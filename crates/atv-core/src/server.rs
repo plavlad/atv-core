@@ -24,6 +24,7 @@ use crate::delegate::{AtvDelegate, EventKind, TrackpadMode};
 use crate::error::{Error, Result};
 use crate::identity::{self, DeviceIdentity};
 use crate::inspector::InspectorHub;
+use crate::media::{MediaHub, MediaInfo};
 use crate::registry::{ActiveConnectionTracker, DeviceRegistry};
 use crate::session::{CompanionSession, DEVICE_MODEL};
 use crate::FrameType;
@@ -113,6 +114,7 @@ pub struct AtvServer {
     airplay_port: u16,
     ui_port: Option<u16>,
     inspector: Arc<InspectorHub>,
+    media_hub: Arc<MediaHub>,
     mouse_mode: Arc<AtomicBool>,
     trackpad_mode: Arc<AtomicU8>,
     delegate: Arc<dyn AtvDelegate>,
@@ -183,10 +185,18 @@ impl AtvServer {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
+        let media_hub = MediaHub::new();
 
-        tasks.push(tokio::spawn(mrp_loop(mrp_listener, shutdown_rx.clone())));
+        tasks.push(tokio::spawn(mrp_loop(
+            mrp_listener,
+            identity.clone(),
+            delegate.clone(),
+            media_hub.clone(),
+            shutdown_rx.clone(),
+        )));
         tasks.push(tokio::spawn(airplay_loop(
             airplay_listener,
+            identity.clone(),
             shutdown_rx.clone(),
         )));
         tasks.push(tokio::spawn(companion_loop(
@@ -209,6 +219,7 @@ impl AtvServer {
                         ui_listener,
                         inspector.clone(),
                         delegate.clone(),
+                        media_hub.clone(),
                         trackpad_mode.clone(),
                         mouse_mode.clone(),
                         identity.name.clone(),
@@ -222,7 +233,7 @@ impl AtvServer {
         }
 
         let rpha = identity.device_id.replace(':', "").to_uppercase();
-        let airplay_id = {
+        let _airplay_id = {
             let mut h = Sha256::new();
             h.update(b"airplay-identity:");
             h.update(identity.server_identifier.as_bytes());
@@ -261,7 +272,7 @@ impl AtvServer {
                     ("Name", identity.name.as_str()),
                     ("UniqueIdentifier", identity.unique_id.as_str()),
                     ("SystemBuildVersion", "22K160"),
-                    ("LocalAirPlayReceiverPairingIdentity", airplay_id.as_str()),
+                    ("LocalAirPlayReceiverPairingIdentity", identity.server_identifier.as_str()),
                     ("ModelName", "Apple TV"),
                     ("AllowPairing", "YES"),
                 ],
@@ -279,6 +290,7 @@ impl AtvServer {
                     ("rpAD", rpad.as_str()),
                     ("rpHI", rphi.as_str()),
                     ("rpBA", identity.device_id.as_str()),
+                    ("rpmrtid", identity.unique_id.as_str()),
                 ],
             ),
             (
@@ -374,6 +386,7 @@ impl AtvServer {
             airplay_port,
             ui_port: actual_ui_port,
             inspector,
+            media_hub,
             mouse_mode,
             trackpad_mode,
             delegate,
@@ -394,6 +407,14 @@ impl AtvServer {
 
     pub fn identity(&self) -> &DeviceIdentity {
         &self.identity
+    }
+
+    pub fn media_hub(&self) -> Arc<MediaHub> {
+        self.media_hub.clone()
+    }
+
+    pub async fn update_media_info(&self, info: MediaInfo) {
+        self.media_hub.update(info).await;
     }
 
     /// The LAN address the services advertise.
@@ -719,6 +740,7 @@ async fn ui_loop(
     listener: TcpListener,
     inspector: Arc<InspectorHub>,
     delegate: Arc<dyn AtvDelegate>,
+    media_hub: Arc<MediaHub>,
     trackpad_mode: Arc<AtomicU8>,
     mouse_mode: Arc<AtomicBool>,
     device_name: String,
@@ -737,17 +759,23 @@ async fn ui_loop(
         };
         let inspector = inspector.clone();
         let delegate = delegate.clone();
+        let media_hub = media_hub.clone();
         let trackpad_mode = trackpad_mode.clone();
         let mouse_mode = mouse_mode.clone();
         let device_name = device_name.clone();
-        tokio::spawn(handle_ui_client(stream, inspector, delegate, trackpad_mode, mouse_mode, device_name));
+        tokio::spawn(handle_ui_client(stream, inspector, delegate, media_hub, trackpad_mode, mouse_mode, device_name));
     }
+}
+
+fn escape_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 async fn handle_ui_client(
     mut stream: TcpStream,
     inspector: Arc<InspectorHub>,
     delegate: Arc<dyn AtvDelegate>,
+    media_hub: Arc<MediaHub>,
     trackpad_mode: Arc<AtomicU8>,
     mouse_mode: Arc<AtomicBool>,
     device_name: String,
@@ -1012,6 +1040,55 @@ async fn handle_ui_client(
             let _ = stream.write_all(resp.as_bytes()).await;
             return;
         }
+        ("GET", "/nowplaying") => {
+            if let Some(m) = media_hub.get().await {
+                let has_art = m.artwork.is_some();
+                let title = escape_json(&m.title);
+                let artist = escape_json(&m.artist);
+                let album = escape_json(&m.album);
+                let app_name = escape_json(&m.app_name);
+                let app_id = escape_json(&m.app_bundle_id);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"has_media\":true,\"media\":{{\"title\":\"{}\",\"artist\":\"{}\",\"album\":\"{}\",\"app_name\":\"{}\",\"app_bundle_id\":\"{}\",\"duration\":{:.3},\"elapsed\":{:.3},\"rate\":{:.2},\"is_playing\":{},\"has_artwork\":{}}}}}",
+                    title, artist, album, app_name, app_id, m.duration, m.elapsed, m.rate, m.is_playing, has_art
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"has_media\":false,\"media\":null}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            return;
+        }
+        ("GET", "/nowplaying/artwork") => {
+            if let Some(m) = media_hub.get().await {
+                if let Some(art) = m.artwork {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        art.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&art).await;
+                    return;
+                }
+            }
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return;
+        }
+        ("POST", "/nowplaying/command") => {
+            if let Some(pos) = req.find("\r\n\r\n") {
+                let body = &req[pos + 4..];
+                if let Some(cmd) = extract_string_from_json(body, "command") {
+                    delegate.on_media_command(&cmd, 0);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+            }
+            let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return;
+        }
         ("GET", "/favicon.ico") => {
             let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(resp.as_bytes()).await;
@@ -1079,7 +1156,13 @@ fn extract_bool_from_json(json: &str, key: &str) -> Option<bool> {
     }
 }
 
-async fn mrp_loop(listener: TcpListener, mut shutdown: watch::Receiver<bool>) {
+async fn mrp_loop(
+    listener: TcpListener,
+    identity: DeviceIdentity,
+    delegate: Arc<dyn AtvDelegate>,
+    media_hub: Arc<MediaHub>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     loop {
         let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -1091,45 +1174,25 @@ async fn mrp_loop(listener: TcpListener, mut shutdown: watch::Receiver<bool>) {
             },
             _ = shutdown.changed() => break,
         };
-        tokio::spawn(handle_mrp(stream));
+        let identity = identity.clone();
+        let delegate = delegate.clone();
+        let media_hub = media_hub.clone();
+        let client_shutdown = shutdown.clone();
+        tokio::spawn(crate::mrp::handle_mrp_client(
+            stream,
+            identity,
+            delegate,
+            media_hub,
+            client_shutdown,
+        ));
     }
 }
 
-async fn handle_mrp(mut stream: TcpStream) {
-    let peer = peer_string(&stream);
-    info!("MRP client connected: {peer}");
-    loop {
-        let Some(size) = read_varint(&mut stream).await else {
-            break;
-        };
-        let mut body = vec![0u8; size];
-        if stream.read_exact(&mut body).await.is_err() {
-            break;
-        }
-        debug!("MRP message size={size}");
-    }
-    info!("MRP client disconnected: {peer}");
-}
-
-async fn read_varint(stream: &mut TcpStream) -> Option<usize> {
-    let mut shift = 0u32;
-    let mut result: usize = 0;
-    loop {
-        let mut byte = [0u8; 1];
-        stream.read_exact(&mut byte).await.ok()?;
-        result |= ((byte[0] & 0x7F) as usize) << shift;
-        if byte[0] & 0x80 == 0 {
-            return Some(result);
-        }
-        shift += 7;
-        if shift > 63 {
-            warn!("varint too long");
-            return None;
-        }
-    }
-}
-
-async fn airplay_loop(listener: TcpListener, mut shutdown: watch::Receiver<bool>) {
+async fn airplay_loop(
+    listener: TcpListener,
+    identity: DeviceIdentity,
+    mut shutdown: watch::Receiver<bool>,
+) {
     loop {
         let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -1141,19 +1204,89 @@ async fn airplay_loop(listener: TcpListener, mut shutdown: watch::Receiver<bool>
             },
             _ = shutdown.changed() => break,
         };
-        tokio::spawn(handle_airplay(stream));
+        tokio::spawn(handle_airplay(stream, identity.clone()));
     }
 }
 
-async fn handle_airplay(mut stream: TcpStream) {
+async fn handle_airplay(mut stream: TcpStream, identity: DeviceIdentity) {
     let peer = peer_string(&stream);
-    info!("AirPlay client connected: {peer}");
+    debug!("AirPlay client connected: {peer}");
     let mut buf = [0u8; 4096];
-    let _ = stream.read(&mut buf).await;
+    let n = match stream.read(&mut buf).await {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+
+    let is_rtsp = req.starts_with("GET ") && req.contains("RTSP/1.0");
+    let proto = if is_rtsp { "RTSP/1.0" } else { "HTTP/1.1" };
+
+    let mut cseq_header = String::new();
+    for line in req.lines() {
+        if line.to_ascii_lowercase().starts_with("cseq:") {
+            let val = line[5..].trim();
+            cseq_header = format!("CSeq: {val}\r\n");
+            break;
+        }
+    }
+
+    let pk = {
+        let mut h = sha2::Sha256::new();
+        h.update(b"pk:");
+        h.update(identity.server_identifier.as_bytes());
+        hex::encode(&h.finalize()[..16])
+    };
+
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+        <plist version=\"1.0\">\n\
+        <dict>\n\
+            <key>deviceID</key>\n\
+            <string>{}</string>\n\
+            <key>features</key>\n\
+            <integer>1518338039</integer>\n\
+            <key>flags</key>\n\
+            <integer>68</integer>\n\
+            <key>model</key>\n\
+            <string>{}</string>\n\
+            <key>name</key>\n\
+            <string>{}</string>\n\
+            <key>pi</key>\n\
+            <string>{}</string>\n\
+            <key>pk</key>\n\
+            <string>{}</string>\n\
+            <key>protocolVersion</key>\n\
+            <string>1.1</string>\n\
+            <key>sourceVersion</key>\n\
+            <string>{}</string>\n\
+            <key>statusFlags</key>\n\
+            <integer>68</integer>\n\
+            <key>vv</key>\n\
+            <integer>2</integer>\n\
+        </dict>\n\
+        </plist>",
+        identity.device_id,
+        DEVICE_MODEL,
+        identity.name,
+        identity.server_identifier,
+        pk,
+        SOURCE_VERSION,
+    );
+
+    let response = format!(
+        "{proto} 200 OK\r\n\
+        {cseq_header}\
+        Content-Type: text/x-apple-plist+xml\r\n\
+        Content-Length: {}\r\n\
+        Server: AirTunes/715.2\r\n\
+        \r\n\
+        {plist}",
+        plist.len()
+    );
+
     use tokio::io::AsyncWriteExt;
-    let _ = stream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK")
-        .await;
+    let _ = stream.write_all(response.as_bytes()).await;
 }
 
 fn peer_string(stream: &TcpStream) -> String {

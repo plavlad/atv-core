@@ -101,6 +101,26 @@ impl AtvDelegate for JniDelegate {
             );
         }
     }
+
+    fn on_text_input(&self, text: &str) {
+        self.call_void_string("onTextInput", text);
+    }
+
+    fn on_media_command(&self, command: &str, param: i64) {
+        if let Ok(mut env) = self.jvm.attach_current_thread() {
+            let cmd_str = match env.new_string(command) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let obj = self.callback.as_obj();
+            let _ = env.call_method(
+                obj,
+                "onMediaCommand",
+                "(Ljava/lang/String;J)V",
+                &[JValue::Object(&cmd_str), JValue::Long(param)],
+            );
+        }
+    }
 }
 
 struct RunningServer {
@@ -244,4 +264,117 @@ pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeIsRunning(
     } else {
         JNI_FALSE
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeUpdateMediaInfo(
+    mut env: JNIEnv,
+    _class: JClass,
+    title: JString,
+    artist: JString,
+    album: JString,
+    app_name: JString,
+    app_bundle_id: JString,
+    duration_sec: jni::sys::jdouble,
+    elapsed_sec: jni::sys::jdouble,
+    playback_rate: jni::sys::jfloat,
+    is_playing: jni::sys::jboolean,
+    artwork_bytes: jni::objects::JByteArray,
+) {
+    let title_str = if !title.is_null() {
+        env.get_string(&title).map(|s| s.into()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let artist_str = if !artist.is_null() {
+        env.get_string(&artist).map(|s| s.into()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let album_str = if !album.is_null() {
+        env.get_string(&album).map(|s| s.into()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let app_name_str = if !app_name.is_null() {
+        env.get_string(&app_name).map(|s| s.into()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let app_bundle_id_str = if !app_bundle_id.is_null() {
+        env.get_string(&app_bundle_id).map(|s| s.into()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let is_playing_bool = is_playing != JNI_FALSE;
+
+    let artwork = if !artwork_bytes.is_null() {
+        match env.convert_byte_array(&artwork_bytes) {
+            Ok(b) if !b.is_empty() => Some(b),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let media_info = atv_core::MediaInfo {
+        title: title_str,
+        artist: artist_str,
+        album: album_str,
+        app_name: app_name_str,
+        app_bundle_id: app_bundle_id_str,
+        duration: duration_sec,
+        elapsed: elapsed_sec,
+        rate: playback_rate,
+        is_playing: is_playing_bool,
+        artwork,
+        timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0),
+    };
+
+    if let Ok(guard) = SERVER_STATE.lock() {
+        if let Some(ref running) = *guard {
+            if let Some(ref server) = running.server {
+                let hub = server.media_hub();
+                running.runtime.spawn(async move {
+                    hub.update(media_info).await;
+                });
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeGetAirplayPort(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    7000
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeGetCompanionPort(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    49153
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeReannounceMdns(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeSetKeyboardFocus(
+    _env: JNIEnv,
+    _class: JClass,
+    _focused: jboolean,
+    _text: JString,
+    _title: JString,
+) {
 }

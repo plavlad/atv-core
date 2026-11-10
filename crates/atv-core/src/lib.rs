@@ -15,6 +15,8 @@ pub mod delegate;
 pub mod error;
 pub mod identity;
 pub mod inspector;
+pub mod media;
+pub mod mrp;
 pub mod opack;
 pub mod registry;
 pub mod server;
@@ -27,6 +29,7 @@ pub use delegate::{AtvDelegate, EventKind, TouchPhase, TrackpadMode};
 pub use error::{Error, Result};
 pub use identity::DeviceIdentity;
 pub use inspector::InspectorHub;
+pub use media::{MediaHub, MediaInfo};
 pub use server::{AtvConfig, AtvServer};
 pub use settings::{UserSettings, DEFAULT_MOUSE_SPEED};
 
