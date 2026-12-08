@@ -148,12 +148,13 @@ pub struct CompanionSession {
     _mouse_mode: Arc<AtomicBool>,
     trackpad_mode: Arc<AtomicU8>,
     unique_id: Vec<u8>,
-    private_key: [u8; 32],
     signing_key: SigningKey,
     auth_pub: [u8; 32],
     verify_private: StaticSecret,
     verify_pub: X25519PublicKey,
     cipher: Option<CompanionCipher>,
+    pending_verify: Option<([u8;32], [u8;32], [u8;32], CompanionCipher)>,
+    enrollment_step: u8,
     current_identifier: Option<String>,
     srp: SrpServer,
     remote_session_id: u32,
@@ -191,7 +192,7 @@ impl CompanionSession {
     ) -> Self {
         let signing_key = SigningKey::from_bytes(&identity.private_key);
         let auth_pub = signing_key.verifying_key().to_bytes();
-        let verify_private = StaticSecret::from(identity.private_key);
+        let verify_private = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let verify_pub = X25519PublicKey::from(&verify_private);
         let remote_session_id: u32 = rand::random();
         let (initial_volume, initial_muted) = delegate.get_audio_state().unwrap_or((0.5, false));
@@ -204,14 +205,15 @@ impl CompanionSession {
             _mouse_mode: mouse_mode,
             trackpad_mode,
             unique_id: identity.server_identifier.as_bytes().to_vec(),
-            private_key: identity.private_key,
             signing_key,
             auth_pub,
             verify_private,
             verify_pub,
             cipher: None,
+            pending_verify: None,
+            enrollment_step: 0,
             current_identifier: None,
-            srp: SrpServer::new(pin, &identity.private_key),
+            srp: SrpServer::new(pin, &rand::random::<[u8;32]>()),
             remote_session_id,
             session_established,
             touch_origin: None,
@@ -260,7 +262,7 @@ impl CompanionSession {
 
     async fn send_opack(&self, frame_type: FrameType, data: &Value) -> Result<()> {
         let payload = opack::pack(data);
-        debug!(">> {:?} {}", frame_type, data);
+        debug!("sending {:?} frame", frame_type);
         self.send_frame(frame_type, &payload).await
     }
 
@@ -274,7 +276,7 @@ impl CompanionSession {
         header.push(FrameType::EOpack as u8);
         header.extend_from_slice(&((plain.len() + 16) as u32).to_be_bytes()[1..]);
         let encrypted = cipher.encrypt(&plain, Some(&header), None)?;
-        debug!(">> E_OPACK {}", data);
+        debug!("sending encrypted control frame");
         let mut out = header;
         out.extend_from_slice(&encrypted);
         self.write_raw(&out).await
@@ -406,11 +408,11 @@ impl CompanionSession {
                 self.handle_auth(frame_type, &data).await
             }
             FrameType::EOpack => {
-                debug!("<< E_OPACK {}", data);
+                debug!("received encrypted control frame");
                 self.handle_control(&data).await
             }
             other => {
-                debug!("{:?} {}", other, data);
+                debug!("ignoring {:?} frame", other);
                 Ok(())
             }
         }
@@ -428,12 +430,13 @@ impl CompanionSession {
             .unwrap_or(0);
         info!("<< {:?} seq={}", frame_type, seq);
 
+        if self.cipher.is_some() { return Err(crate::controller_trust::denied()); }
         match (frame_type, seq) {
             (FrameType::PsStart, 1) => self.pair_setup_m1().await,
             (FrameType::PsNext, 3) => self.pair_setup_m3(&pairing_data).await,
             (FrameType::PsNext, 5) => self.pair_setup_m5(&pairing_data).await,
             (FrameType::PvStart, 1) => self.pair_verify_m1(&pairing_data).await,
-            (FrameType::PvNext, 3) => self.pair_verify_m3().await,
+            (FrameType::PvNext, 3) => self.pair_verify_m3(&pairing_data).await,
             _ => {
                 warn!("unsupported auth step: frame={:?} seq={}", frame_type, seq);
                 Ok(())
@@ -442,17 +445,15 @@ impl CompanionSession {
     }
 
     async fn pair_setup_m1(&mut self) -> Result<()> {
+        self.registry.lock().await.trust.start_enrollment()?;
+        self.enrollment_step = 1;
+        self.srp = SrpServer::new(self.pin, &rand::random::<[u8;32]>());
         let tlv_data = tlv::write(&[
             (tags::SEQ_NO, &[0x02]),
             (tags::SALT, self.srp.salt()),
             (tags::PUBLIC_KEY, &self.srp.public_key()),
             (27, &[0x01]),
         ]);
-        info!("pairing PIN is {:04}", self.pin);
-        self.inspector.emit(
-            "auth",
-            &format!("{{\"step\":\"pair_setup_m1\",\"pin\":{:04}}}", self.pin),
-        );
         self.send_opack(
             FrameType::PsNext,
             &Value::dict(vec![
@@ -467,6 +468,7 @@ impl CompanionSession {
         &mut self,
         pairing_data: &std::collections::BTreeMap<u8, Vec<u8>>,
     ) -> Result<()> {
+        if std::mem::take(&mut self.enrollment_step) != 1 {return Err(crate::controller_trust::denied());}
         let public_key = pairing_data
             .get(&tags::PUBLIC_KEY)
             .ok_or_else(|| Error::Protocol("missing client public key".into()))?;
@@ -479,6 +481,7 @@ impl CompanionSession {
             "auth",
             &format!("{{\"step\":\"pair_setup_m3\",\"verified\":{proof_ok}}}"),
         );
+        if proof_ok { self.enrollment_step = 2; }
         let tlv_data = if proof_ok {
             tlv::write(&[
                 (tags::SEQ_NO, &[0x04]),
@@ -498,6 +501,7 @@ impl CompanionSession {
         &mut self,
         pairing_data: &std::collections::BTreeMap<u8, Vec<u8>>,
     ) -> Result<()> {
+        if std::mem::take(&mut self.enrollment_step) != 2 {return Err(crate::controller_trust::denied());}
         let shared = self.srp.session_key()?.to_vec();
         let session_key = hkdf_expand("Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info", &shared);
         let mut chacha = CompanionCipher::new(&session_key, &session_key, 8)?;
@@ -506,7 +510,12 @@ impl CompanionSession {
             .ok_or_else(|| Error::Protocol("missing encrypted data".into()))?;
         let decrypted = chacha.decrypt(encrypted, None, Some(b"PS-Msg05"))?;
         let client_tlv = tlv::read(&decrypted);
-        debug!("paired client: {} TLV entries", client_tlv.len());
+        let not_authorized = crate::controller_trust::denied;
+        let id = client_tlv.get(&tags::IDENTIFIER).filter(|id| (1..=64).contains(&id.len())).ok_or_else(not_authorized)?;
+        let key: [u8;32] = client_tlv.get(&tags::PUBLIC_KEY).and_then(|b|b.as_slice().try_into().ok()).ok_or_else(not_authorized)?;
+        let sig=client_tlv.get(&tags::SIGNATURE).ok_or_else(not_authorized)?;
+        let x=hkdf_expand("Pair-Setup-Controller-Sign-Salt","Pair-Setup-Controller-Sign-Info",&shared);
+        self.registry.lock().await.trust.confirm_enrollment(&x,id,key,sig)?;
 
         let accessory_x = hkdf_expand(
             "Pair-Setup-Accessory-Sign-Salt",
@@ -556,7 +565,7 @@ impl CompanionSession {
         self.delegate.on_event(EventKind::Paired, "");
         self.inspector.emit("paired", "{}");
         // Fresh salt/verifier for the next pairing attempt.
-        self.srp = SrpServer::new(self.pin, &self.private_key);
+        self.srp = SrpServer::new(self.pin, &rand::random::<[u8;32]>());
         Ok(())
     }
 
@@ -564,6 +573,9 @@ impl CompanionSession {
         &mut self,
         pairing_data: &std::collections::BTreeMap<u8, Vec<u8>>,
     ) -> Result<()> {
+        self.pending_verify = None;
+        self.verify_private = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        self.verify_pub = X25519PublicKey::from(&self.verify_private);
         let server_pub = self.verify_pub.to_bytes();
         let client_pub_bytes = pairing_data
             .get(&tags::PUBLIC_KEY)
@@ -575,6 +587,7 @@ impl CompanionSession {
         let shared = self
             .verify_private
             .diffie_hellman(&X25519PublicKey::from(client_pub));
+        if !shared.was_contributory() { return Err(crate::controller_trust::denied()); }
         let session_key = hkdf_expand(
             "Pair-Verify-Encrypt-Salt",
             "Pair-Verify-Encrypt-Info",
@@ -597,11 +610,12 @@ impl CompanionSession {
             Some(b"PV-Msg02"),
         )?;
 
-        self.cipher = Some(CompanionCipher::new(
+        let candidate_cipher = CompanionCipher::new(
             &hkdf_expand("", "ServerEncrypt-main", shared.as_bytes()),
             &hkdf_expand("", "ClientEncrypt-main", shared.as_bytes()),
             12,
-        )?);
+        )?;
+        self.pending_verify=Some((client_pub,server_pub,session_key,candidate_cipher));
 
         self.inspector.emit("auth", "{\"step\":\"pair_verify_m1\"}");
 
@@ -619,7 +633,15 @@ impl CompanionSession {
         .await
     }
 
-    async fn pair_verify_m3(&mut self) -> Result<()> {
+    async fn pair_verify_m3(&mut self, fields: &std::collections::BTreeMap<u8,Vec<u8>>) -> Result<()> {
+        let denied=crate::controller_trust::denied;
+        let (client,server,session_key,candidate)=self.pending_verify.take().ok_or_else(denied)?;
+        let enc=fields.get(&tags::ENCRYPTED_DATA).ok_or_else(denied)?;
+        let mut c=CompanionCipher::new(&session_key,&session_key,8)?;
+        let inner=tlv::read(&c.decrypt(enc,None,Some(b"PV-Msg03"))?);
+        let id=inner.get(&tags::IDENTIFIER).ok_or_else(denied)?;
+        let sig=inner.get(&tags::SIGNATURE).ok_or_else(denied)?;
+        self.registry.lock().await.trust.confirm_session(&client,id,&server,sig)?;
         self.send_opack(
             FrameType::PvNext,
             &Value::dict(vec![Value::kv(
@@ -628,6 +650,7 @@ impl CompanionSession {
             )]),
         )
         .await?;
+        self.cipher=Some(candidate);
         info!("verification complete, encrypted control channel enabled");
         self.delegate.on_event(EventKind::Verified, "");
         self.inspector.emit("verified", "{}");
@@ -641,7 +664,7 @@ impl CompanionSession {
 
     async fn handle_control(&mut self, data: &Value) -> Result<()> {
         self.delegate
-            .on_event(EventKind::ControlMessage, &data.to_string());
+            .on_event(EventKind::ControlMessage, "");
         // iOS 27 sends `_systemInfo` with the identifier in the `model` key
         // instead of `_i`; accept both so the `_systemInfo` arm below fires.
         let identifier = data
@@ -713,7 +736,7 @@ impl CompanionSession {
                 self.send_response(xid, None, 0).await?;
                 info!("<< _sessionStop: remote session closed");
                 self.delegate
-                    .on_event(EventKind::SessionStopped, &content.to_string());
+                    .on_event(EventKind::SessionStopped, "");
                 self.inspector.emit("session_stopped", "{}");
             }
             Some("_hidC") => {
@@ -810,10 +833,7 @@ impl CompanionSession {
             Some("_tiC") | Some("_rtiData") => {
                 if let Some(text) = extract_text_input(&content) {
                     self.delegate.on_text_input(&text);
-                    self.inspector.emit(
-                        "text_input",
-                        &format!("{{\"text\":{:?}}}", text),
-                    );
+                    self.inspector.emit("text_input", "{}");
                 }
                 if xid.is_some() {
                     self.send_response(xid, None, 0).await?;
@@ -897,9 +917,7 @@ impl CompanionSession {
                     Some(tokio::time::Instant::now() + timeout);
             }
             _ => {
-                if let Some(id) = &identifier {
-                    debug!("<< unhandled control message: {id} content={content}");
-                }
+                debug!("unhandled control message");
                 if xid.is_some() {
                     self.send_response(xid, None, 0).await?;
                 }

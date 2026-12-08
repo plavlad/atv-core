@@ -8,7 +8,6 @@
 -keep class com.corvofeng.fakeatv.DeviceInfo** { *; }
 -keep class com.corvofeng.fakeatv.AtvService** { *; }
 -keep class com.corvofeng.fakeatv.AtvAccessibilityService** { *; }
--keep class com.corvofeng.fakeatv.BootReceiver** { *; }
 -keep class com.corvofeng.fakeatv.MainActivity** { *; }
 
 # Keep annotations & signature

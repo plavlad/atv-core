@@ -62,8 +62,10 @@ pub struct AtvConfig {
     pub mouse_mode: bool,
     /// Operating mode: Direction, Mouse, or Idle (preview only).
     pub trackpad_mode: TrackpadMode,
-    /// Port for Debug Web UI & Inspector (None to disable, default Some(8765)).
+    /// Port for Debug Web UI & Inspector (disabled by default, loopback only).
     pub ui_port: Option<u16>,
+    /// An owner-controlled, app-private persistence path for the first enrolled controller.
+    pub controller_store: Option<std::path::PathBuf>,
     /// Initial mouse speed multiplier (default 0.5).
     pub mouse_speed: f64,
     /// Hardware / MAC-like identifier (e.g. "84:2F:57:2E:6C:EE").
@@ -95,7 +97,8 @@ impl Default for AtvConfig {
             ip: None,
             mouse_mode: initial_mode.is_mouse(),
             trackpad_mode: initial_mode,
-            ui_port: Some(8765),
+            ui_port: None,
+            controller_store: None,
             mouse_speed: settings.mouse_speed,
             device_id: Some(identity.device_id),
             server_identifier: Some(identity.server_identifier),
@@ -173,7 +176,10 @@ impl AtvServer {
             None => detect_local_ip()?,
         };
 
-        let (mrp_listener, mrp_port) = bind_with_fallback(MRP_PORT, "MRP").await?;
+        let trust = crate::controller_trust::ControllerTrust::load(config.controller_store.clone())?;
+        // Now Playing is disabled until MRP has its own authenticated trust boundary.
+        // Do not open or advertise an idle MRP listener as a substitute.
+        let mrp_port = 0;
         let (companion_listener, companion_port) =
             bind_with_fallback(COMPANION_PORT, "Companion").await?;
         // Port 7000 is normally occupied when macOS AirPlay Receiver is on;
@@ -187,13 +193,6 @@ impl AtvServer {
         let mut tasks = Vec::new();
         let media_hub = MediaHub::new();
 
-        tasks.push(tokio::spawn(mrp_loop(
-            mrp_listener,
-            identity.clone(),
-            delegate.clone(),
-            media_hub.clone(),
-            shutdown_rx.clone(),
-        )));
         tasks.push(tokio::spawn(airplay_loop(
             airplay_listener,
             identity.clone(),
@@ -203,6 +202,7 @@ impl AtvServer {
             companion_listener,
             identity.clone(),
             config.pin,
+            trust,
             delegate.clone(),
             inspector.clone(),
             trackpad_mode.clone(),
@@ -212,7 +212,7 @@ impl AtvServer {
 
         let mut actual_ui_port = None;
         if let Some(ui_p) = config.ui_port {
-            match TcpListener::bind((Ipv4Addr::UNSPECIFIED, ui_p)).await {
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, ui_p)).await {
                 Ok(ui_listener) => {
                     actual_ui_port = Some(ui_p);
                     tasks.push(tokio::spawn(ui_loop(
@@ -265,18 +265,6 @@ impl AtvServer {
         };
 
         let services: Vec<(&str, u16, Vec<(&str, &str)>)> = vec![
-            (
-                "_mediaremotetv._tcp.local.",
-                mrp_port,
-                vec![
-                    ("Name", identity.name.as_str()),
-                    ("UniqueIdentifier", identity.unique_id.as_str()),
-                    ("SystemBuildVersion", "22K160"),
-                    ("LocalAirPlayReceiverPairingIdentity", identity.server_identifier.as_str()),
-                    ("ModelName", "Apple TV"),
-                    ("AllowPairing", "YES"),
-                ],
-            ),
             (
                 "_companion-link._tcp.local.",
                 companion_port,
@@ -369,8 +357,7 @@ impl AtvServer {
         info!("Name      : \"{}\"", identity.name);
         info!("Device ID : {}", identity.device_id);
         info!("Server ID : {}", identity.server_identifier);
-        info!("PIN       : {:04}", config.pin);
-        info!("MRP       : {ip}:{mrp_port}");
+        info!("MRP is disabled until its client authentication is verified");
         info!("Companion : {ip}:{companion_port}");
         info!("AirPlay   : {ip}:{airplay_port}");
         if let Some(port) = actual_ui_port {
@@ -567,14 +554,18 @@ async fn companion_loop(
     listener: TcpListener,
     identity: DeviceIdentity,
     pin: u32,
+    trust: crate::controller_trust::ControllerTrust,
     delegate: Arc<dyn AtvDelegate>,
     inspector: Arc<InspectorHub>,
     trackpad_mode: Arc<AtomicU8>,
     mouse_mode: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let registry = Arc::new(Mutex::new(DeviceRegistry::new(Duration::from_secs(24 * 3600))));
+    let mut registry = DeviceRegistry::new(Duration::from_secs(24 * 3600));
+    registry.trust = trust;
+    let registry = Arc::new(Mutex::new(registry));
     let active_tracker = Arc::new(Mutex::new(ActiveConnectionTracker::new()));
+    let connections = Arc::new(tokio::sync::Semaphore::new(8));
 
     loop {
         let stream = tokio::select! {
@@ -587,6 +578,7 @@ async fn companion_loop(
             },
             _ = shutdown.changed() => break,
         };
+        let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
         let identity = identity.clone();
         let delegate = delegate.clone();
         let inspector = inspector.clone();
@@ -596,6 +588,7 @@ async fn companion_loop(
         let active_tracker = active_tracker.clone();
         let mut client_shutdown = shutdown.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             tokio::select! {
                 _ = handle_companion(stream, identity, pin, delegate, inspector, trackpad_mode, mouse_mode, registry, active_tracker) => {},
                 _ = client_shutdown.changed() => {},
@@ -656,8 +649,12 @@ async fn handle_companion(
 
     const MAX_FRAME_LENGTH: usize = 2 * 1024 * 1024; // 2MB protection against malformed frames
 
+    let initial_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
-        let deadline = *timeout_deadline.lock().await;
+        let mut deadline = *timeout_deadline.lock().await;
+        if !session.is_established() {
+            deadline = Some(deadline.unwrap_or(initial_deadline).min(initial_deadline));
+        }
         let timeout_fut = async {
             if let Some(dl) = deadline {
                 tokio::time::sleep_until(dl).await;
@@ -691,6 +688,8 @@ async fn handle_companion(
                     info!("companion connection from {peer} timed out without remote session; closing to free channel");
                     break;
                 }
+                *timeout_deadline.lock().await = None;
+                continue;
             }
         }
         let Some(frame_type) = FrameType::from_u8(header[0]) else {
@@ -705,15 +704,18 @@ async fn handle_companion(
             break;
         }
         let mut payload = vec![0u8; length];
-        if let Err(e) = reader.read_exact(&mut payload).await {
-            disconnect_reason = format!("incomplete_frame:{e}");
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(20), reader.read_exact(&mut payload)).await,
+            Ok(Ok(_))
+        ) {
+            disconnect_reason = "incomplete_frame".into();
             break;
         }
         debug!("companion frame={:?} length={length}", frame_type);
-        if let Err(e) = session.handle_frame(frame_type, &payload, &header).await {
-            disconnect_reason = format!("error:{e}");
-            warn!("companion error: {e}");
-            break;
+        match tokio::time::timeout(Duration::from_secs(20), session.handle_frame(frame_type, &payload, &header)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => { disconnect_reason = format!("error:{e}"); break; }
+            Err(_) => { disconnect_reason = "frame_timeout".into(); break; }
         }
     }
 

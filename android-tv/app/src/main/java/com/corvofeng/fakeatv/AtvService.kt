@@ -5,13 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
-import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -32,11 +28,14 @@ class AtvService : Service(), AtvNative.Callback {
         const val BROADCAST_EVENT = "com.corvofeng.fakeatv.EVENT_BROADCAST"
 
         const val EXTRA_NAME = "extra_name"
-        const val EXTRA_PIN = "extra_pin"
         const val EXTRA_BUTTON = "extra_button"
         const val EXTRA_EVENT_TYPE = "extra_event_type"
         const val EXTRA_EVENT_DETAIL = "extra_event_detail"
 
+        @Volatile var displayCode: Int? = null
+            private set
+        @Volatile var showCodeUntil: Long = 0
+            private set
         @Volatile
         var isRunning = false
             private set
@@ -45,23 +44,15 @@ class AtvService : Service(), AtvNative.Callback {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var currentName: String? = null
-    private var currentPin: Int = 1111
 
     @Volatile
     private var isStopping = false
     private var startThread: Thread? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var screenReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        protectProcess()
-        KeyDispatcher.init(this)
         initMenuBinding()
-        registerNetworkCallback()
-        registerScreenReceiver()
     }
 
     private fun initMenuBinding() {
@@ -82,73 +73,6 @@ class AtvService : Service(), AtvNative.Callback {
         broadcast("MenuBinding", lower)
     }
 
-    private fun protectProcess() {
-        try {
-            val uri = android.net.Uri.parse("content://com.dangbei.dangbeiref.data/process_protect_list_info")
-            val cv = android.content.ContentValues().apply {
-                put("appPackageName", packageName)
-                put("appName", "FakeAtv")
-                put("appVersion", 1)
-            }
-            contentResolver.insert(uri, cv)
-            Log.i(TAG, "Registered in Dangbei process protect list")
-        } catch (_: Exception) {
-            // Ignore if content provider not available
-        }
-    }
-
-    private fun registerNetworkCallback() {
-        try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                val callback = object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        Log.i(TAG, "Network became available on Android TV")
-                        if (!isRunning && !isStopping) {
-                            val name = currentName ?: DeviceInfo.getDeviceName(this@AtvService)
-                            startServer(name, currentPin)
-                        }
-                    }
-                }
-                cm.registerDefaultNetworkCallback(callback)
-                networkCallback = callback
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to register network callback", e)
-        }
-    }
-
-    private fun registerScreenReceiver() {
-        try {
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context?, intent: Intent?) {
-                    val action = intent?.action ?: return
-                    Log.i(TAG, "Received broadcast: $action")
-                    if (action == ACTION_SET_MENU_BINDING) {
-                        val btn = intent.getStringExtra(EXTRA_BUTTON)
-                            ?: intent.getStringExtra("button")
-                            ?: "none"
-                        applyMenuBinding(btn)
-                        return
-                    }
-                    if (!isRunning && !isStopping) {
-                        val name = currentName ?: DeviceInfo.getDeviceName(this@AtvService)
-                        startServer(name, currentPin)
-                    }
-                }
-            }
-            val filter = IntentFilter().apply {
-                addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_USER_PRESENT)
-                addAction(ACTION_SET_MENU_BINDING)
-            }
-            registerReceiver(receiver, filter)
-            screenReceiver = receiver
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to register screen receiver", e)
-        }
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -162,19 +86,21 @@ class AtvService : Service(), AtvNative.Callback {
                     ?: "none"
                 applyMenuBinding(btn)
             }
-            else -> {
-                val name = intent?.getStringExtra(EXTRA_NAME) ?: DeviceInfo.getDeviceName(this)
-                val pin = intent?.getIntExtra(EXTRA_PIN, 1111) ?: 1111
+            ACTION_START -> if (!isRunning && startThread?.isAlive != true) {
+                KeyDispatcher.init(this, connectDriver = true)
+                val name = intent.getStringExtra(EXTRA_NAME) ?: DeviceInfo.getDeviceName(this)
+                val pin = 1000 + java.security.SecureRandom().nextInt(9000)
+                displayCode = pin
+                showCodeUntil = android.os.SystemClock.elapsedRealtime() + 180_000
                 startServer(name, pin)
             }
+            else -> { stopSelf(); return START_NOT_STICKY }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     @Synchronized
     private fun startServer(name: String, pin: Int) {
-        currentName = name
-        currentPin = pin
         isStopping = false
 
         if (isRunning) return
@@ -183,11 +109,11 @@ class AtvService : Service(), AtvNative.Callback {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
-                    buildNotification(name, pin),
+                    buildNotification(name),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 )
             } else {
-                startForeground(NOTIFICATION_ID, buildNotification(name, pin))
+                startForeground(NOTIFICATION_ID, buildNotification(name))
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to startForeground", e)
@@ -226,13 +152,22 @@ class AtvService : Service(), AtvNative.Callback {
                 val hasValidIp = !localIp.isNullOrBlank()
 
                 if (hasValidIp) {
-                    Log.i(TAG, "Attempt $attempts: starting native server with IP $localIp (Name: $name, PIN: $pin)")
-                    val started = AtvNative.nativeStartServer(name, pin, deviceId, serverId, localIp!!, this)
+                    Log.i(TAG, "Attempt $attempts: starting native server with IP $localIp (приёмник: $name)")
+                    val started = try {
+                        AtvNative.nativeStartServer(name, pin, deviceId, serverId, localIp!!,
+                            DeviceInfo.identitySeed(this), java.io.File(noBackupFilesDir, "companion-owner").absolutePath, this)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Не удалось открыть локальное хранилище сопряжения", e)
+                        false
+                    }
+                    if (isStopping || Thread.currentThread().isInterrupted) {
+                        if (started) AtvNative.nativeStopServer()
+                        break
+                    }
                     if (started) {
                         isRunning = true
                         broadcast("ServerStatus", "running")
                         Log.i(TAG, "Native server started successfully on attempt $attempts with IP $localIp")
-                        AtvMediaManager.init(this@AtvService)
                         break
                     } else {
                         Log.w(TAG, "nativeStartServer returned false on attempt $attempts, will retry in 2.5s")
@@ -251,6 +186,7 @@ class AtvService : Service(), AtvNative.Callback {
             if (!isRunning && !isStopping) {
                 Log.e(TAG, "Failed to start native server after $attempts attempts")
                 broadcast("ServerStatus", "failed")
+                stopSelf()
             }
         }.apply {
             this.name = "AtvServerStartThread"
@@ -264,7 +200,8 @@ class AtvService : Service(), AtvNative.Callback {
         startThread?.interrupt()
         startThread = null
 
-        if (!isRunning) return
+        displayCode = null
+        showCodeUntil = 0
         Log.i(TAG, "Stopping native server")
         AtvNative.nativeStopServer()
         isRunning = false
@@ -309,8 +246,8 @@ class AtvService : Service(), AtvNative.Callback {
     override fun onTextInput(text: String) {
         val inserted = AtvAccessibilityService.instance?.setFocusedText(text) == true
         val status = if (inserted) "applied" else "ignored"
-        Log.i(TAG, "onTextInput [$status]: $text")
-        broadcast("TextInput", "$status: $text")
+        Log.i(TAG, "onTextInput: $status")
+        broadcast("TextInput", status)
     }
 
     override fun onMediaCommand(command: String, param: Long) {
@@ -342,7 +279,7 @@ class AtvService : Service(), AtvNative.Callback {
         }
     }
 
-    private fun buildNotification(name: String, pin: Int): Notification {
+    private fun buildNotification(name: String): Notification {
         val pendingIntent = PendingIntent.getActivity(
             this,
             0,
@@ -352,7 +289,7 @@ class AtvService : Service(), AtvNative.Callback {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Приёмник Apple TV Remote")
-            .setContentText("Ожидание подключений как \"$name\" (PIN: $pin)")
+            .setContentText("Ожидание подключений как \"$name\"")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -365,19 +302,6 @@ class AtvService : Service(), AtvNative.Callback {
         super.onDestroy()
         stopServer()
 
-        networkCallback?.let {
-            try {
-                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                cm?.unregisterNetworkCallback(it)
-            } catch (_: Exception) {}
-            networkCallback = null
-        }
 
-        screenReceiver?.let {
-            try {
-                unregisterReceiver(it)
-            } catch (_: Exception) {}
-            screenReceiver = null
-        }
     }
 }

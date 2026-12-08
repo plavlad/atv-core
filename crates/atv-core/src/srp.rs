@@ -81,7 +81,7 @@ impl SrpServer {
         // v = g^x % N
         let verifier = g.modpow(&x, &n);
 
-        // b = fixed server private (32 bytes of 0xaa in fake_atv)
+        // b is a fresh server nonce in production; fixtures provide known vectors.
         let server_private = BigUint::from_bytes_be(server_private);
 
         // B = (k*v + g^b) % N
@@ -112,6 +112,9 @@ impl SrpServer {
 
     /// Process the client's public key A (SRPServerSession.process).
     pub fn process(&mut self, client_public: &[u8]) -> Result<(), Error> {
+        if client_public.is_empty() || client_public.len() > 384 {
+            return Err(Error::Srp("invalid SRP public key length".into()));
+        }
         let a = BigUint::from_bytes_be(client_public);
         if &a % &self.n == BigUint::zero() {
             return Err(Error::Srp("client public key is zero mod N".into()));
@@ -155,7 +158,8 @@ impl SrpServer {
 
     /// Verify the client's proof M1 (SRPServerSession.verify_proof).
     pub fn verify_proof(&self, proof: &[u8]) -> bool {
-        self.key_proof.as_deref() == Some(proof)
+        use subtle::ConstantTimeEq;
+        self.key_proof.as_ref().is_some_and(|expected| bool::from(expected.as_slice().ct_eq(proof)))
     }
 
     /// H(A | M | K), sent back in the M4 TLV (srptools `key_proof_hash`).

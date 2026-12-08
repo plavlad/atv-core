@@ -30,7 +30,7 @@
 | macOS（Apple Silicon） | [`AppleTVRemote-arm64.dmg`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-arm64.dmg) |
 | macOS（Intel） | [`AppleTVRemote-x86_64.dmg`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-x86_64.dmg) |
 | Windows（x86_64） | [`AppleTVRemote-windows-x86_64.zip`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-windows-x86_64.zip) / [`.exe`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-windows-x86_64.exe) |
-| Android TV / Google TV | [`FakeAtv-release.apk`](https://github.com/corvofeng/atv-core/releases/latest/download/FakeAtv-release.apk) |
+| Android TV / Google TV | [No public APK for this candidate](docs/ANDROID_RELEASE_GATE.md) |
 
 想自己编译？见[从源码构建](#从源码构建)。
 
@@ -54,7 +54,7 @@
 ### 功能限制
 
 - **Android TV 必须开启网络 ADB。** Android 禁止普通应用向其它 App 注入方向键 / 确认键，因此按键注入依赖本地 ADB 通道；无障碍服务仅作兜底，并负责全局返回 / 主页动作。完整步骤见 [Android TV 前置要求](#android-tv)。
-- **配对使用固定 PIN。** iPhone 提示输入配对码时，输入 **`1111`** 即可。
+- **Android 使用随机 PIN。** iPhone 提示输入配对码时，请使用电视上显示的随机配对码。
 - macOS 版使用自签名证书签名，首次启动 Gatekeeper 会告警，见 [macOS 前置要求](#macos)。
 
 ---
@@ -127,7 +127,7 @@ xattr -dr com.apple.quarantine /Applications/AppleTVRemote.app
 # → build/AppleTVRemote-arm64.dmg，拖入 /Applications
 
 # Android TV —— 编译并安装 APK
-./scripts/build_android.sh
+./scripts/build_android.sh debug
 adb install -r android-tv/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n com.corvofeng.fakeatv/.MainActivity
 ```
@@ -155,7 +155,7 @@ python3 scripts/bridge_emulator.py logs -f      # 跟踪日志
 python3 scripts/bridge_emulator.py stop         # 停止
 ```
 
-随后在 iPhone → 控制中心 → Apple TV 遥控器 → 选择 **`Android TV Emulator`** → 输入 PIN `1111`。
+随后在 iPhone → 控制中心 → Apple TV 遥控器 → 选择 **`Android TV Emulator`** → 输入电视上显示的配对码。
 
 桥接通过 `adb forward` 透传 `49152/49153/49154` 端口，并把 Bonjour 记录（`_mediaremotetv._tcp`、`_companion-link._tcp`）代理广播到物理 Wi-Fi，因此 iPhone 连接宿主机后会被透明路由到模拟器。
 

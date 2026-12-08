@@ -37,10 +37,16 @@ echo "=== Building atv-android native library ==="
 
 cd "$ROOT_DIR"
 
-BUILD_MODE="${1:-release}"
-KEYSTORE_PATH="${2:-$ROOT_DIR/Corvo_Development.p12}"
-KEYSTORE_PASS="${3:-${MACOS_CERT_P12_PASSWORD:-corvo-developer}}"
-
+BUILD_MODE="${1:-release-unsigned}"
+case "$BUILD_MODE" in
+    release)
+        : "${ATV_ANDROID_KEYSTORE:?explicit private Android release keystore required}"
+        : "${ATV_ANDROID_KEYSTORE_PASSWORD:?set a private Android release password}"
+        test -f "$ATV_ANDROID_KEYSTORE" || { echo "Missing release keystore" >&2; exit 1; }
+        ;;
+    release-unsigned|debug) ;;
+    *) echo "Use release-unsigned, release, or debug" >&2; exit 2 ;;
+esac
 if command -v cargo-ndk &> /dev/null; then
     echo "Found cargo-ndk, building arm64-v8a + armeabi-v7a release..."
     cargo ndk -t arm64-v8a -t armeabi-v7a -o "$ROOT_DIR/android-tv/app/src/main/jniLibs" build --release -p atv-android
@@ -79,36 +85,19 @@ fi
 echo "=== Building Android TV APK ($BUILD_MODE) ==="
 cd "$ROOT_DIR/android-tv"
 
-if [ "$BUILD_MODE" = "release" ]; then
+if [ "$BUILD_MODE" != "debug" ]; then
     ./gradlew assembleRelease
     
     UNSIGNED_APK="$ROOT_DIR/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk"
     SIGNED_APK="$ROOT_DIR/android-tv/app/build/outputs/apk/release/FakeAtv-release.apk"
     
-    if [ -f "$KEYSTORE_PATH" ]; then
-        echo "🔏 Signing APK with keystore: $KEYSTORE_PATH..."
-        # Locate apksigner from Android SDK
-        APKSIGNER_BIN=""
-        if [ -n "$ANDROID_HOME" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
-            APKSIGNER_BIN=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
-        fi
-        
-        if [ -n "$APKSIGNER_BIN" ] && [ -x "$APKSIGNER_BIN" ]; then
-            "$APKSIGNER_BIN" sign \
-                --ks "$KEYSTORE_PATH" \
-                --ks-type PKCS12 \
-                --ks-pass "pass:$KEYSTORE_PASS" \
-                --out "$SIGNED_APK" \
-                "$UNSIGNED_APK"
-            
-            echo "🔍 Verifying APK signature..."
-            "$APKSIGNER_BIN" verify -v "$SIGNED_APK"
-            echo "✅ Signed APK created at: $SIGNED_APK"
-        else
-            echo "⚠️ apksigner not found in ANDROID_HOME/build-tools. Left APK as unsigned: $UNSIGNED_APK"
-        fi
+    if [ "$BUILD_MODE" = "release" ]; then
+        APKSIGNER=$(find "${ANDROID_HOME:?}/build-tools" -type f -name apksigner | sort -V | tail -1)
+        test -x "$APKSIGNER" || { echo "Missing apksigner" >&2; exit 1; }
+        "$APKSIGNER" sign --ks "$ATV_ANDROID_KEYSTORE" --ks-pass env:ATV_ANDROID_KEYSTORE_PASSWORD --out "$SIGNED_APK" "$UNSIGNED_APK"
+        "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK"
     else
-        echo "ℹ️ Keystore $KEYSTORE_PATH not found, keeping unsigned APK at $UNSIGNED_APK"
+        echo "Unsigned engineering candidate (not an installable release): $UNSIGNED_APK"
     fi
 else
     ./gradlew assembleDebug

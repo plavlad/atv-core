@@ -43,7 +43,7 @@ object LocalAdbDriver {
             Log.i(TAG, "Attempting to connect to local ADB at $ADB_HOST:$ADB_PORT...")
             val context = appContext
             val d = if (context != null) {
-                val keyDir = File(context.filesDir, "adb")
+                val keyDir = File(context.noBackupFilesDir, "adb")
                 keyDir.mkdirs()
                 val privFile = File(keyDir, "adbkey")
                 val pubFile = File(keyDir, "adbkey.pub")
@@ -99,7 +99,7 @@ object LocalAdbDriver {
         val keycode = if (isMappedToMenu) {
             "KEYCODE_MENU"
         } else {
-            KEY_MAP[buttonName.lowercase()] ?: "KEYCODE_${buttonName.uppercase()}"
+            KEY_MAP[buttonName.lowercase()] ?: return false
         }
 
         if (!isConnected.get()) {

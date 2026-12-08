@@ -24,6 +24,8 @@ object AtvNative {
         deviceId: String,
         serverId: String,
         localIp: String,
+        seed: ByteArray,
+        trustPath: String,
         callback: Callback
     ): Boolean
 

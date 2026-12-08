@@ -31,6 +31,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnMenuBinding: Button
     private lateinit var btnInjectionMode: Button
 
+    private val refresh = object : Runnable {
+        override fun run() { updateUi(); tvPin.postDelayed(this, 1000) }
+    }
     private val logEntries = mutableListOf<String>()
 
     private val receiver = object : BroadcastReceiver() {
@@ -70,7 +73,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnToggle.setOnClickListener {
-            if (AtvService.isRunning) {
+            if (AtvService.isRunning || AtvService.displayCode != null) {
                 val intent = Intent(this, AtvService::class.java).apply {
                     action = AtvService.ACTION_STOP
                 }
@@ -81,6 +84,20 @@ class MainActivity : AppCompatActivity() {
             btnToggle.postDelayed({ updateUi() }, 500)
         }
 
+        // Tap the status while stopped to forget the previously enrolled owner.
+        tvPin.setOnClickListener {
+            if (!AtvService.isRunning && AtvService.displayCode == null &&
+                java.io.File(noBackupFilesDir, "companion-owner").exists()) {
+                AlertDialog.Builder(this).setTitle("Забыть сопряжённый пульт?")
+                    .setMessage("Для нового подключения потребуется код с экрана ТВ.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Забыть") { _, _ ->
+                        val deleted = java.io.File(noBackupFilesDir, "companion-owner").delete()
+                        Toast.makeText(this, if (deleted) "Пульт удалён" else "Не удалось удалить сопряжение", Toast.LENGTH_SHORT).show()
+                        updateUi()
+                    }.show()
+            }
+        }
         btnAccessibility.setOnClickListener {
             if (RemoteController.isHardwareAvailable) {
                 Toast.makeText(this, "Hardware remote driver (/dev/input/event0) is active!\nNo accessibility service needed.", Toast.LENGTH_SHORT).show()
@@ -95,36 +112,27 @@ class MainActivity : AppCompatActivity() {
                 startActivity(intent)
             } catch (e: ActivityNotFoundException) {
                 AlertDialog.Builder(this)
-                    .setTitle("Accessibility Settings")
-                    .setMessage(
-                        "This device does not have a system Accessibility Settings page.\n\n" +
-                        "Enable via ADB:\n\n" +
-                        "adb shell settings put secure enabled_accessibility_services com.corvofeng.fakeatv/.AtvAccessibilityService\n" +
-                        "adb shell settings put secure accessibility_enabled 1"
-                    )
+                    .setTitle("Специальные возможности")
+                    .setMessage("Откройте настройки телевизора и найдите службу Fake Apple TV в разделе специальных возможностей. Не меняйте другие разрешения и не включайте сетевую отладку.")
                     .setPositiveButton("OK", null)
                     .show()
             }
         }
 
-        // Auto-start service on app launch
-        if (!AtvService.isRunning) {
-            startAtvService()
-        }
     }
 
     override fun onResume() {
         super.onResume()
         val filter = IntentFilter(AtvService.BROADCAST_EVENT)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(receiver, filter)
-        }
-        updateUi()
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        tvPin.removeCallbacks(refresh)
+        refresh.run()
     }
 
     override fun onPause() {
+        tvPin.removeCallbacks(refresh)
         super.onPause()
         unregisterReceiver(receiver)
     }
@@ -134,7 +142,6 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, AtvService::class.java).apply {
             action = AtvService.ACTION_START
             putExtra(AtvService.EXTRA_NAME, deviceName)
-            putExtra(AtvService.EXTRA_PIN, 1111)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
@@ -145,14 +152,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateUi() {
         val running = AtvService.isRunning
+        val starting = !running && AtvService.displayCode != null
         val deviceName = DeviceInfo.getDeviceName(this)
         val deviceId = DeviceInfo.getDeviceId(this)
-        tvStatus.text = if (running) "$deviceName: Running" else "$deviceName: Stopped"
+        tvStatus.text = when { running -> "$deviceName: работает"; starting -> "$deviceName: запускается…"; else -> "$deviceName: остановлен" }
         tvStatus.setTextColor(if (running) 0xFF4CAF50.toInt() else 0xFFF44336.toInt())
-        btnToggle.text = if (running) "Stop Server" else "Start Server"
+        btnToggle.text = when { running -> "Остановить"; starting -> "Отменить запуск"; else -> "Запустить" }
 
         tvIp.text = "IP: ${getWifiIpAddress()}   ID: $deviceId"
-        tvPin.text = "Pairing PIN: 1111"
+        tvPin.text = when {
+            starting -> "Ожидание сети…"
+            !running && java.io.File(noBackupFilesDir, "companion-owner").exists() -> "Пульт сохранён. Нажмите здесь, чтобы забыть его."
+            !running -> "Для сопряжения запустите приёмник кнопкой ниже."
+            java.io.File(noBackupFilesDir, "companion-owner").exists() -> "Сопряжённый пульт сохранён"
+            android.os.SystemClock.elapsedRealtime() >= AtvService.showCodeUntil -> "Срок кода истёк. Для нового кода перезапустите приёмник."
+            else -> "Код сопряжения: ${AtvService.displayCode ?: "…"}"
+        }
 
         val currentBinding = DeviceInfo.getMenuButtonBinding(this)
         tvMenuBinding.text = "Menu 键映射: ${getMenuBindingDisplayName(currentBinding)}"

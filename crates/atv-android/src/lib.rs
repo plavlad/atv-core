@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JClass, JByteArray, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use once_cell::sync::Lazy;
@@ -140,6 +140,8 @@ pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeStartServer(
     device_id: JString,
     server_id: JString,
     local_ip: JString,
+    seed: JByteArray,
+    trust_path: JString,
     callback: JObject,
 ) -> jboolean {
     let mut state_guard = match SERVER_STATE.lock() {
@@ -199,9 +201,18 @@ pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeStartServer(
         }
     };
 
+    let seed: [u8;32] = match env.convert_byte_array(&seed).ok().and_then(|b| b.try_into().ok()) {
+        Some(bytes) => bytes, None => return JNI_FALSE,
+    };
+    let path: String = match env.get_string(&trust_path) { Ok(s) => s.into(), Err(_) =>return JNI_FALSE };
+    let path=std::path::PathBuf::from(path);
+    if !path.is_absolute() || !(1000..=9999).contains(&pin) { return JNI_FALSE; }
     let delegate = Arc::new(JniDelegate::new(jvm, global_callback));
     let mut config = AtvConfig::default();
     config.name = device_name;
+    config.ui_port = None;
+    config.controller_store=Some(path);
+    config.private_key=Some(seed);
     config.pin = pin as u32;
     config.device_id = device_id_str;
     config.server_identifier = server_id_str;

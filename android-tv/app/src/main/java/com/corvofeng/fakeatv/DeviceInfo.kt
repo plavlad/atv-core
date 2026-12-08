@@ -14,6 +14,19 @@ object DeviceInfo {
     const val PREF_MENU_BUTTON_BINDING = "menu_button_binding"
     const val PREF_INJECTION_MODE = "injection_mode"
 
+    /** Local secret, never derived from a public device ID; excluded from Android backup. */
+    @Synchronized fun identitySeed(context: Context): ByteArray {
+        val file = java.io.File(context.noBackupFilesDir, "companion-identity")
+        val store = android.util.AtomicFile(file)
+        if (!file.exists()) {
+            val seed = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+            val out = store.startWrite()
+            try { out.write(seed); store.finishWrite(out) }
+            catch (e: Exception) { store.failWrite(out); throw e }
+        }
+        return store.readFully().also { require(it.size == 32) { "Invalid receiver identity" } }
+    }
+
     fun getPrefs(context: Context): SharedPreferences {
         val storageContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !context.isDeviceProtectedStorage) {
             try {

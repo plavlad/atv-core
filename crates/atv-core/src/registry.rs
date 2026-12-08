@@ -25,6 +25,7 @@ pub struct DeviceRecord {
 /// Registry of paired/known companion devices.
 /// Retains device state and session IDs across reconnections with a 24-hour TTL.
 pub struct DeviceRegistry {
+    pub(crate) trust: crate::controller_trust::ControllerTrust,
     devices: HashMap<String, DeviceRecord>,
     aliases: HashMap<String, String>,
     ttl: Duration,
@@ -33,6 +34,7 @@ pub struct DeviceRegistry {
 impl DeviceRegistry {
     pub fn new(ttl: Duration) -> Self {
         Self {
+            trust: crate::controller_trust::ControllerTrust::load(None).expect("in-memory store"),
             devices: HashMap::new(),
             aliases: HashMap::new(),
             ttl,

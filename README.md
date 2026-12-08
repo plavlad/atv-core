@@ -1,5 +1,7 @@
 # Fake Apple TV (atv-core) 📺
 
+> **Android release candidate:** [current Android status, pairing changes and release gate](docs/ANDROID_RELEASE_GATE.md). Verify on hardware before publishing. MRP/Now Playing is disabled in this branch.
+
 > **English Version** | [中文版本](README_zh.md)
 
 **Turn the Apple TV Remote that's already built into your iPhone into a controller for Android TV and Mac.** Pull down Control Center, pick your device, and start navigating — no jailbreak, no third-party app, no extra hardware.
@@ -30,7 +32,7 @@ Prebuilt binaries are attached to the [latest release](https://github.com/corvof
 | macOS (Apple Silicon) | [`AppleTVRemote-arm64.dmg`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-arm64.dmg) |
 | macOS (Intel) | [`AppleTVRemote-x86_64.dmg`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-x86_64.dmg) |
 | Windows (x86_64) | [`AppleTVRemote-windows-x86_64.zip`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-windows-x86_64.zip) / [`.exe`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-windows-x86_64.exe) |
-| Android TV / Google TV | [`FakeAtv-release.apk`](https://github.com/corvofeng/atv-core/releases/latest/download/FakeAtv-release.apk) |
+| Android TV / Google TV | [No public APK for this candidate](docs/ANDROID_RELEASE_GATE.md) |
 
 Prefer to build it yourself? See [Build from source](#build-from-source).
 
@@ -54,7 +56,7 @@ Prefer to build it yourself? See [Build from source](#build-from-source).
 ### Limitations
 
 - **Android TV needs network ADB.** Android blocks ordinary apps from injecting D-pad / Select keys into other apps, so key injection relies on a local ADB channel. The Accessibility Service is only a fallback and handles global actions (Back / Home). Full setup: [Android TV prerequisites](#android-tv).
-- **Pairing uses a fixed PIN.** When the iPhone asks for a pairing code, enter **`1111`**.
+- **Android pairing:** start the receiver on the TV, then enter the code shown there into the iPhone.
 - The macOS app is signed with a self-signed certificate, so Gatekeeper will warn on first launch. See [macOS prerequisites](#macos).
 
 ---
@@ -67,7 +69,7 @@ Prefer to build it yourself? See [Build from source](#build-from-source).
 4. **Open Control Center to find the Remote**:
    - Swipe down from the top-right corner of your screen to open **Control Center**, then tap the circled **Apple TV Remote** icon.
    - *(If the icon is not in Control Center, go to iOS **Settings → Control Center** and add "Apple TV Remote" from "More Controls")*.
-   - Select your target device from the top dropdown, and enter PIN **`1111`** when prompted.
+   - Select your target device from the top dropdown, and enter the pairing code shown on the receiver when prompted.
 
 ### macOS
 
@@ -127,7 +129,7 @@ Download and extract `AppleTVRemote-windows-x86_64.zip` (or run `AppleTVRemote-w
 # → build/AppleTVRemote-arm64.dmg ; drag to /Applications
 
 # Android TV — build and install the APK
-./scripts/build_android.sh
+./scripts/build_android.sh debug
 adb install -r android-tv/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n com.corvofeng.fakeatv/.MainActivity
 ```
@@ -155,7 +157,7 @@ python3 scripts/bridge_emulator.py logs -f      # tail logs
 python3 scripts/bridge_emulator.py stop         # stop daemon
 ```
 
-Then pair from iPhone → Control Center → Apple TV Remote → **`Android TV Emulator`** → PIN `1111`.
+Then pair from iPhone → Control Center → Apple TV Remote → **`Android TV Emulator`** → enter the code shown on the TV.
 
 The bridge forwards ports `49152/49153/49154` via `adb forward` and proxies the Bonjour records (`_mediaremotetv._tcp`, `_companion-link._tcp`) onto the physical Wi-Fi, so the iPhone connects to the host and is transparently routed to the emulator.
 

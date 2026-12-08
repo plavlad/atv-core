@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod controller_trust;
 pub mod crypto;
 pub mod delegate;
 pub mod error;

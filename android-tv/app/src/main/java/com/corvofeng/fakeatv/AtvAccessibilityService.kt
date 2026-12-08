@@ -28,8 +28,6 @@ class AtvAccessibilityService : AccessibilityService() {
     private var screenHeight = 1080
     private var pointerX = 960f
     private var pointerY = 540f
-    @Volatile
-    private var lastEditableNode: AccessibilityNodeInfo? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -49,42 +47,10 @@ class AtvAccessibilityService : AccessibilityService() {
             Log.i(TAG, "Screen resolution: ${screenWidth}x${screenHeight}")
         }
 
-        // Auto-start AtvService if not already running
-        if (!AtvService.isRunning) {
-            val deviceName = DeviceInfo.getDeviceName(this)
-            val serviceIntent = Intent(this, AtvService::class.java).apply {
-                action = AtvService.ACTION_START
-                putExtra(AtvService.EXTRA_NAME, deviceName)
-                putExtra(AtvService.EXTRA_PIN, 1111)
-            }
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent)
-                } else {
-                    startService(serviceIntent)
-                }
-                Log.i(TAG, "AtvService auto-started from AtvAccessibilityService")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to start AtvService from AtvAccessibilityService", e)
-            }
-        }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val source = event?.source ?: return
-        val type = event.eventType
-        if ((type == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
-                    type == AccessibilityEvent.TYPE_VIEW_CLICKED ||
-                    type == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED ||
-                    type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) &&
-            source.isEditable
-        ) {
-            lastEditableNode?.recycle()
-            lastEditableNode = AccessibilityNodeInfo.obtain(source)
-            Log.d(TAG, "Editable node captured for text input")
-        }
-        source.recycle()
-    }
+    // Resolve the current focus only at dispatch time, never retain a previous app’s field.
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
     override fun onInterrupt() {
         Log.w(TAG, "AtvAccessibilityService interrupted")
@@ -92,8 +58,6 @@ class AtvAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        lastEditableNode?.recycle()
-        lastEditableNode = null
         instance = null
         Log.i(TAG, "AtvAccessibilityService destroyed")
     }
@@ -101,31 +65,17 @@ class AtvAccessibilityService : AccessibilityService() {
     fun setFocusedText(text: String): Boolean {
         if (text.isEmpty()) return false
 
-        val focusedNode = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: lastEditableNode
-
-        if (focusedNode == null || !focusedNode.isEditable) {
-            Log.w(TAG, "No editable focused node for text input")
-            return false
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        try {
+            if (!node.isEditable || !node.isFocused || node.isPassword) return false
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        } finally {
+            @Suppress("DEPRECATION")
+            node.recycle()
         }
-
-        val arguments = Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                text
-            )
-        }
-
-        val success = focusedNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
-        if (success) {
-            Log.i(TAG, "Text inserted into focused editable node")
-            lastEditableNode?.recycle()
-            lastEditableNode = AccessibilityNodeInfo.obtain(focusedNode)
-        } else {
-            Log.w(TAG, "Failed to insert text into editable node")
-        }
-        return success
     }
 
     @Volatile

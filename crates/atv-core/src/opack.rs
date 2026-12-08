@@ -267,11 +267,42 @@ fn pack_inner(data: &Value, objects: &mut Vec<Vec<u8>>) -> Vec<u8> {
 /// Unpack OPACK data, returning the value and the remaining bytes,
 /// byte-identical to `fake_atv.opack_unpack`.
 pub fn unpack(data: &[u8]) -> Result<(Value, &[u8]), OpackError> {
-    let mut objects: Vec<Value> = Vec::new();
-    unpack_inner(data, &mut objects)
+    let mut state = DecodeState::default();
+    unpack_inner(data, &mut state, 0)
 }
 
-fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, &'a [u8]), OpackError> {
+// Fixed per-frame bounds apply before allocation, including copies from the object table.
+// Companion control messages are small; do not allow arbitrary data to grow the process.
+#[derive(Default)]
+struct DecodeState {
+    objects: Vec<Value>,
+    nodes: usize,
+    bytes: usize,
+}
+
+impl DecodeState {
+    fn charge_bytes(&mut self, n: usize) -> Result<(), OpackError> {
+        self.bytes = self.bytes.checked_add(n).filter(|v| *v <= 4 * 1024 * 1024)
+            .ok_or_else(|| OpackError("decoded bytes exceed limit".into()))?;
+        Ok(())
+    }
+
+    fn scalar_size(v: &Value) -> usize {
+        match v { Value::Str(s) => s.len(), Value::Bytes(b) => b.len(), _ => 0 }
+    }
+
+    fn reference(&mut self, i: usize) -> Result<Value, OpackError> {
+        let v = self.objects.get(i).ok_or_else(|| OpackError("unknown object reference".into()))?;
+        self.charge_bytes(Self::scalar_size(v))?;
+        Ok(self.objects[i].clone())
+    }
+}
+
+fn unpack_inner<'a>(data: &'a [u8], state: &mut DecodeState, depth: usize) -> Result<(Value, &'a [u8]), OpackError> {
+    state.nodes += 1;
+    if depth > 32 || state.nodes > 8192 {
+        return Err(OpackError("decoded structure exceeds limit".into()));
+    }
     let err = |msg: &str| OpackError(msg.to_string());
     if data.is_empty() {
         return Err(err("empty input"));
@@ -346,6 +377,7 @@ fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, 
             if data.len() < 1 + size {
                 return Err(err("truncated string"));
             }
+            state.charge_bytes(size)?;
             let s = std::str::from_utf8(&data[1..1 + size])
                 .map_err(|_| err("invalid utf-8 string"))?
                 .to_string();
@@ -356,14 +388,16 @@ fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, 
             if data.len() < 1 + size_len {
                 return Err(err("truncated string length"));
             }
-            let mut size: usize = 0;
+            let mut n: u64 = 0;
             for (i, b) in data[1..1 + size_len].iter().enumerate() {
-                size |= (*b as usize) << (8 * i);
+                n |= (*b as u64) << (8 * i);
             }
+            let size = usize::try_from(n).map_err(|_| err("length exceeds platform"))?;
             let start = 1 + size_len;
-            if data.len() < start + size {
+            if size > data.len() - start {
                 return Err(err("truncated string body"));
             }
+            state.charge_bytes(size)?;
             let s = std::str::from_utf8(&data[start..start + size])
                 .map_err(|_| err("invalid utf-8 string"))?
                 .to_string();
@@ -374,6 +408,7 @@ fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, 
             if data.len() < 1 + size {
                 return Err(err("truncated bytes"));
             }
+            state.charge_bytes(size)?;
             (Value::Bytes(data[1..1 + size].to_vec()), &data[1 + size..])
         }
         0x91..=0x94 => {
@@ -381,14 +416,16 @@ fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, 
             if data.len() < 1 + size_len {
                 return Err(err("truncated bytes length"));
             }
-            let mut size: usize = 0;
+            let mut n: u64 = 0;
             for (i, b) in data[1..1 + size_len].iter().enumerate() {
-                size |= (*b as usize) << (8 * i);
+                n |= (*b as u64) << (8 * i);
             }
+            let size = usize::try_from(n).map_err(|_| err("length exceeds platform"))?;
             let start = 1 + size_len;
-            if data.len() < start + size {
+            if size > data.len() - start {
                 return Err(err("truncated bytes body"));
             }
+            state.charge_bytes(size)?;
             (
                 Value::Bytes(data[start..start + size].to_vec()),
                 &data[start + size..],
@@ -406,14 +443,14 @@ fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, 
                     if ptr[0] == 0x03 {
                         break;
                     }
-                    let (item, rest) = unpack_inner(ptr, objects)?;
+                    let (item, rest) = unpack_inner(ptr, state, depth + 1)?;
                     output.push(item);
                     ptr = rest;
                 }
                 ptr = &ptr[1..];
             } else {
                 for _ in 0..count {
-                    let (item, rest) = unpack_inner(ptr, objects)?;
+                    let (item, rest) = unpack_inner(ptr, state, depth + 1)?;
                     output.push(item);
                     ptr = rest;
                 }
@@ -433,16 +470,16 @@ fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, 
                     if ptr[0] == 0x03 {
                         break;
                     }
-                    let (key, rest) = unpack_inner(ptr, objects)?;
-                    let (val, rest) = unpack_inner(rest, objects)?;
+                    let (key, rest) = unpack_inner(ptr, state, depth + 1)?;
+                    let (val, rest) = unpack_inner(rest, state, depth + 1)?;
                     output.push((key, val));
                     ptr = rest;
                 }
                 ptr = &ptr[1..];
             } else {
                 for _ in 0..count {
-                    let (key, rest) = unpack_inner(ptr, objects)?;
-                    let (val, rest) = unpack_inner(rest, objects)?;
+                    let (key, rest) = unpack_inner(ptr, state, depth + 1)?;
+                    let (val, rest) = unpack_inner(rest, state, depth + 1)?;
                     output.push((key, val));
                     ptr = rest;
                 }
@@ -452,10 +489,7 @@ fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, 
         }
         0xA0..=0xC0 => {
             let index = (marker - 0xA0) as usize;
-            let value = objects
-                .get(index)
-                .ok_or_else(|| err("object reference out of range"))?
-                .clone();
+            let value = state.reference(index)?;
             add_ref = false;
             (value, &data[1..])
         }
@@ -468,18 +502,36 @@ fn unpack_inner<'a>(data: &'a [u8], objects: &mut Vec<Value>) -> Result<(Value, 
             for (i, b) in data[1..1 + size_len].iter().enumerate() {
                 index |= (*b as usize) << (8 * i);
             }
-            let value = objects
-                .get(index)
-                .ok_or_else(|| err("object reference out of range"))?
-                .clone();
+            let value = state.reference(index)?;
             add_ref = false;
             (value, &data[1 + size_len..])
         }
         m => return Err(err(&format!("unknown OPACK marker {m:#x}"))),
     };
 
-    if add_ref && !objects.contains(&value) {
-        objects.push(value.clone());
+    if add_ref && !state.objects.contains(&value) {
+        if state.objects.len() >= 1024 { return Err(err("object table exceeds limit")); }
+        state.charge_bytes(DecodeState::scalar_size(&value))?;
+        state.objects.push(value.clone());
     }
     Ok((value, remaining))
+}
+
+#[cfg(test)]
+mod resource_budget_tests {
+    use super::*;
+    #[test]
+    fn small_remote_message_round_trips_within_budget() {
+        let v = Value::dict(vec![Value::kv("name", Value::str("Living Room")), Value::kv("id", Value::int(42))]);
+        let encoded = pack(&v);
+        let (decoded, tail) = unpack(&encoded).unwrap();
+        assert_eq!(decoded, v);
+        assert!(tail.is_empty());
+    }
+    #[test]
+    fn byte_budget_is_cumulative_and_fails_closed() {
+        let mut state = DecodeState::default();
+        assert!(state.charge_bytes(64).is_ok());
+        assert!(state.charge_bytes(4 * 1024 * 1024).is_err());
+    }
 }

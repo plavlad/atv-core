@@ -29,14 +29,14 @@ object KeyDispatcher {
     var lastUsedEngine: String = "未执行"
         private set
 
-    fun init(context: Context) {
+    fun init(context: Context, connectDriver: Boolean = false) {
         val savedModeKey = DeviceInfo.getInjectionMode(context)
         currentMode = InjectionMode.fromKey(savedModeKey)
         menuBindingButton = DeviceInfo.getMenuButtonBinding(context)
         Log.i(TAG, "KeyDispatcher initialized: mode=$currentMode, menuBinding=$menuBindingButton")
 
         // Pre-warm local ADB connection in background if mode is AUTO or ADB
-        if (currentMode == InjectionMode.AUTO || currentMode == InjectionMode.ADB) {
+        if (connectDriver && (currentMode == InjectionMode.AUTO || currentMode == InjectionMode.ADB)) {
             LocalAdbDriver.init(context)
         }
     }
