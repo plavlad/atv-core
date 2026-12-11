@@ -6,6 +6,8 @@ This fork currently builds a **private engineering candidate**, not a verified p
 
 * The Android receiver starts only from the TV screen. A new install displays a random four-digit code, permits at most five enrollment starts in a three-minute window, and accepts a single owner. Reconnecting requires proving possession of the stored controller key. Stop and tap the pairing status to forget the owner locally.
 * The owner and random per-install receiver identity stay in app-private storage excluded from backup. The PIN and entered text are not activity logs. The Android receiver does not start a diagnostic web server, and the unverified MRP/Now Playing service does not listen or advertise. The Apple TV Remote still needs to be tested end to end on hardware. No claim is made about AirPlay video or screen mirroring.
+* Automatic input does not start ADB or open raw input devices. It uses standard Android actions or eligible focus controls. Navigation varies by TV, Android version and the foreground app; an accepted or offered action is not proof of the effect. Device-specific modes are explicit choices. Basic media keys do not require notification access.
+* Text edits target a currently focused, eligible editable field. The transport distinguishes a complete text value from an insertion at the selection. Password and other sensitive fields are rejected, and raw input is omitted from the app's own diagnostics.
 * The controller signature checks follow the data contracts in Apple's [Pair Setup](https://github.com/apple/HomeKitADK/blob/master/HAP/HAPPairingPairSetup.c) and [Pair Verify](https://github.com/apple/HomeKitADK/blob/master/HAP/HAPPairingPairVerify.c). These are HAP references, **not** an Apple certification or a guarantee about iOS's private Companion implementation.
 
 ## Candidate build
@@ -14,6 +16,8 @@ Use JDK 17, Android SDK 34/build-tools 34, an Android NDK, both Rust Android tar
 
     cargo test --locked -p atv-core
     ./scripts/build_android.sh release-unsigned
+    android-tv/app/qa/check.sh
+    python3 -m unittest discover -s scripts/tests
 
 The build script uses the Rust lockfile and runs Android release lint. An unsigned APK is suitable for inspection, not installation or distribution. The Android build job neither uploads nor releases that APK. A separately labeled private QA copy may be signed with a disposable QA-only identity for an owner-approved device. It is not a production update: do not uninstall or overwrite a differently signed installation. Keep the final signing key separate from this repository; do not use the development, macOS or upstream identity. For a previously installed same-package app, Android will accept an in-place update only under its existing signing lineage and a suitable version.
 
