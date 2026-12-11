@@ -40,6 +40,7 @@ DEVICE_MODEL = "AppleTV5,3"
 SOURCE_VERSION = "715.2"
 
 dns_processes = []
+owned_forwards = set()
 target_device = None
 device_name = DEFAULT_DEVICE_NAME
 
@@ -68,9 +69,7 @@ def get_target_device(requested_serial=None):
     if not devices:
         return None
     emulators = [d for d in devices if d.startswith("emulator-")]
-    if emulators:
-        return emulators[0]
-    return devices[0]
+    return emulators[0] if len(emulators) == 1 else None
 
 def adb_cmd(args, serial=None):
     s = serial or target_device
@@ -96,18 +95,26 @@ def get_process_name(pid):
         return res.stdout.strip()
     return "unknown"
 
+def process_is_bridge(pid):
+    if pid <= 1:
+        return False
+    result = subprocess.run(
+        ["ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "command="],
+        capture_output=True, text=True,
+    )
+    fields = result.stdout.strip().split(maxsplit=1)
+    if result.returncode or len(fields) != 2 or fields[0] != str(os.getuid()):
+        return False
+    script = os.path.realpath(__file__)
+    return any(f" {script} {action}" in fields[1] + " " for action in ("run ", "start "))
+
+
 def get_running_pid():
-    if not os.path.exists(PID_FILE):
-        return None
     try:
         with open(PID_FILE, "r") as f:
             pid = int(f.read().strip())
-        os.kill(pid, 0)
-        return pid
+        return pid if process_is_bridge(pid) else None
     except (OSError, ValueError):
-        # Stale PID file
-        if os.path.exists(PID_FILE):
-            os.remove(PID_FILE)
         return None
 
 # =========================================================================
@@ -165,43 +172,57 @@ def start_mdns_service(name: str, service_type: str, port: int, txt_records: lis
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     dns_processes.append(proc)
 
-def remove_bridge_adb_forwards(target_dev=None):
-    res = subprocess.run(["adb", "forward", "--list"], capture_output=True, text=True)
-    if res.returncode == 0:
-        for line in res.stdout.strip().splitlines():
-            parts = line.split()
-            if len(parts) >= 3:
-                dev = parts[0]
-                local_spec = parts[1]
-                remote_spec = parts[2]
-                if remote_spec in (f"tcp:{DEFAULT_MRP_PORT}", f"tcp:{DEFAULT_COMPANION_PORT}"):
-                    if target_dev is None or target_dev == dev:
-                        subprocess.run(["adb", "-s", dev, "forward", "--remove", local_spec], capture_output=True)
+def add_bridge_adb_forward(serial, local_port, remote_port):
+    local_spec, remote_spec = f"tcp:{local_port}", f"tcp:{remote_port}"
+    result = subprocess.run(
+        adb_cmd(["forward", "--no-rebind", local_spec, remote_spec], serial),
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        raise RuntimeError(f"ADB forward rejected for {local_spec}: {result.stderr.strip()}")
+    owned_forwards.add((serial, local_spec, remote_spec))
 
-def cleanup_local_services(serial=None):
-    print("\nStopping bridge and cleaning up mDNS & port forwards...")
-    for p in dns_processes:
-        try:
-            p.terminate()
-            p.wait(timeout=1)
-        except Exception:
+
+def cleanup_local_services():
+    for proc in dns_processes:
+        if proc.poll() is None:
             try:
-                p.kill()
-            except Exception:
+                proc.terminate()
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            except ProcessLookupError:
                 pass
-    remove_bridge_adb_forwards(serial)
-    print("Cleanup done.")
+    dns_processes.clear()
+    if not owned_forwards:
+        return
+    try:
+        result = subprocess.run(["adb", "forward", "--list"], capture_output=True, text=True)
+        if result.returncode == 0:
+            current = {tuple(line.split()) for line in result.stdout.splitlines()}
+            for serial, local_spec, remote_spec in sorted(owned_forwards & current):
+                subprocess.run(adb_cmd(["forward", "--remove", local_spec], serial), capture_output=True)
+    finally:
+        owned_forwards.clear()
 
 # =========================================================================
 # Bridge Execution Core
 # =========================================================================
 
-async def run_bridge(serial=None, name=DEFAULT_DEVICE_NAME, mrp_port=DEFAULT_MRP_PORT, companion_port=DEFAULT_COMPANION_PORT, airplay_port=DEFAULT_AIRPLAY_PORT):
+async def run_bridge(*args, **kwargs):
+    try:
+        await serve_bridge(*args, **kwargs)
+    finally:
+        cleanup_local_services()
+
+
+async def serve_bridge(serial=None, name=DEFAULT_DEVICE_NAME, mrp_port=DEFAULT_MRP_PORT, companion_port=DEFAULT_COMPANION_PORT, airplay_port=DEFAULT_AIRPLAY_PORT):
     global target_device, device_name
     device_name = name
     target_device = get_target_device(serial)
     if not target_device:
-        print("Error: No ADB devices or emulators found.", file=sys.stderr)
+        print("Error: No unique local emulator found; select an intended device explicitly.", file=sys.stderr)
         print("Please start the Android TV emulator or check 'adb devices'.", file=sys.stderr)
         sys.exit(1)
 
@@ -229,11 +250,8 @@ async def run_bridge(serial=None, name=DEFAULT_DEVICE_NAME, mrp_port=DEFAULT_MRP
 
     # 1. Setup adb port forwards (Mac loopback -> Emulator default ports)
     print(f"1. Configuring ADB forwards (127.0.0.1:{local_forward_mrp} -> emulator:{DEFAULT_MRP_PORT})...")
-    res1 = subprocess.run(adb_cmd(["forward", f"tcp:{local_forward_mrp}", f"tcp:{DEFAULT_MRP_PORT}"]), capture_output=True, text=True)
-    res2 = subprocess.run(adb_cmd(["forward", f"tcp:{local_forward_companion}", f"tcp:{DEFAULT_COMPANION_PORT}"]), capture_output=True, text=True)
-    if res1.returncode != 0 or res2.returncode != 0:
-        print(f"Error configuring ADB forward: {res1.stderr} {res2.stderr}", file=sys.stderr)
-        sys.exit(1)
+    add_bridge_adb_forward(target_device, local_forward_mrp, DEFAULT_MRP_PORT)
+    add_bridge_adb_forward(target_device, local_forward_companion, DEFAULT_COMPANION_PORT)
 
     # 2. Start TCP relay servers on 0.0.0.0
     print("2. Starting TCP relays on Mac network interfaces...")
@@ -315,7 +333,7 @@ async def run_bridge(serial=None, name=DEFAULT_DEVICE_NAME, mrp_port=DEFAULT_MRP
     print("Instructions:")
     print("1. On iPhone / iPad, open Control Center -> tap Apple TV Remote.")
     print(f"2. You should now see \"{device_name}\" in the device list!")
-    print("3. Tap it and enter PIN: 1111")
+    print("3. Use the pairing code shown by the selected receiver, if compatible.")
     print("4. Press buttons or swipe on iPhone -> watch the Android TV emulator react!")
     print("=" * 60)
     sys.stdout.flush()
@@ -326,10 +344,7 @@ async def run_bridge(serial=None, name=DEFAULT_DEVICE_NAME, mrp_port=DEFAULT_MRP
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
 
-    try:
-        await stop_event.wait()
-    finally:
-        cleanup_local_services(target_device)
+    await stop_event.wait()
 
 # =========================================================================
 # CLI Commands: start, stop, restart, status, logs
@@ -368,7 +383,7 @@ def cmd_start(args):
     # Check device before daemonizing
     dev = get_target_device(args.serial)
     if not dev:
-        print("Error: No ADB devices or emulators found.", file=sys.stderr)
+        print("Error: No unique local emulator found; select an intended device explicitly.", file=sys.stderr)
         print("Please start the Android TV emulator or check 'adb devices'.", file=sys.stderr)
         sys.exit(1)
 
@@ -444,46 +459,27 @@ def cmd_start(args):
 
 def cmd_stop(args):
     pid = get_running_pid()
-    state = {}
-    if os.path.exists(STATE_FILE):
+    if not pid:
+        print("No managed bridge is running. No processes or forwards changed.")
+        return
+    print(f"Stopping bridge process (PID: {pid})...")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    for _ in range(30):
+        if not process_is_bridge(pid):
+            break
+        time.sleep(0.1)
+    else:
+        raise SystemExit("Bridge has not stopped; no unrelated process or forward was touched.")
+    # The running bridge owns its subprocesses and forward cleanup.
+    for path in (PID_FILE, STATE_FILE):
         try:
-            with open(STATE_FILE, "r") as f:
-                state = json.load(f)
-        except Exception:
+            os.remove(path)
+        except FileNotFoundError:
             pass
-
-    serial = state.get("serial")
-
-    if pid:
-        print(f"Stopping bridge process (PID: {pid})...")
-        try:
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(30):
-                time.sleep(0.1)
-                try:
-                    os.kill(pid, 0)
-                except OSError:
-                    break
-            else:
-                os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-
-    # Clean up pid & state
-    if os.path.exists(PID_FILE):
-        os.remove(PID_FILE)
-    if os.path.exists(STATE_FILE):
-        os.remove(STATE_FILE)
-
-    # Clean up any orphaned dns-sd processes
-    subprocess.run(["pkill", "-f", "dns-sd -R .*_mediaremotetv"], capture_output=True)
-    subprocess.run(["pkill", "-f", "dns-sd -R .*_companion-link"], capture_output=True)
-    subprocess.run(["pkill", "-f", "dns-sd -R .*_airplay"], capture_output=True)
-
-    # Clean up ADB forwards
-    remove_bridge_adb_forwards(serial)
-
-    print("✓ Bridge stopped and all port forwards removed.")
+    print("✓ Bridge stopped.")
 
 def cmd_status(args):
     pid = get_running_pid()
