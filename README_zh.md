@@ -23,14 +23,14 @@
 
 ## 下载
 
-预编译包已附在[最新 Release](https://github.com/corvofeng/atv-core/releases/latest)：
+上游桌面预编译包已附在[上游 Release](https://github.com/corvofeng/atv-core/releases/latest)：
 
 | 平台 | 下载 |
 | :--- | :--- |
 | macOS（Apple Silicon） | [`AppleTVRemote-arm64.dmg`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-arm64.dmg) |
 | macOS（Intel） | [`AppleTVRemote-x86_64.dmg`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-x86_64.dmg) |
 | Windows（x86_64） | [`AppleTVRemote-windows-x86_64.zip`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-windows-x86_64.zip) / [`.exe`](https://github.com/corvofeng/atv-core/releases/latest/download/AppleTVRemote-windows-x86_64.exe) |
-| Android TV / Google TV | [No public APK for this candidate](docs/ANDROID_RELEASE_GATE.md) |
+| Android TV / Google TV | [该候选版本暂未公开发布 APK](docs/ANDROID_RELEASE_GATE.md) |
 
 想自己编译？见[从源码构建](#从源码构建)。
 
@@ -42,7 +42,7 @@
 | :--- | :--- | :--- |
 | **遥控端** | 控制中心带原生 **Apple TV 遥控器**的 iPhone / iPad | 手机侧无需安装任何 App |
 | **macOS 被控端** | Apple Silicon 与 Intel Mac（菜单栏 App + CLI） | 需授予「辅助功能」权限 |
-| **Android 被控端** | Android TV、Google TV、电视盒子、模拟器 | 需开启网络 ADB，见[功能限制](#功能限制) |
+| **Android 被控端** | Android TV、Google TV、电视盒子、模拟器 | 电视与 iPhone 的实机互操作尚待验证，见[功能限制](#功能限制) |
 | **网络** | 遥控端与被控端处于同一局域网 | 需关闭 AP 隔离 / 访客网络 |
 
 **已测试机型** <!-- TODO: 补充你的真实测试矩阵，例如 iOS 17.x / macOS 14 (Apple Silicon) / 索尼 Bravia Google TV、小米盒子、模拟器 API 30 -->：
@@ -53,7 +53,7 @@
 
 ### 功能限制
 
-- **Android TV 必须开启网络 ADB。** Android 禁止普通应用向其它 App 注入方向键 / 确认键，因此按键注入依赖本地 ADB 通道；无障碍服务仅作兜底，并负责全局返回 / 主页动作。完整步骤见 [Android TV 前置要求](#android-tv)。
+- **Android TV 的功能取决于所选输入驱动。** 无障碍服务可处理受支持的系统操作和当前界面控件，但不能保证第三方电视应用的方向键和确认键均可用。连接和配对不需要启用网络调试。
 - **Android 使用随机 PIN。** iPhone 提示输入配对码时，请使用电视上显示的随机配对码。
 - macOS 版使用自签名证书签名，首次启动 Gatekeeper 会告警，见 [macOS 前置要求](#macos)。
 
@@ -63,23 +63,15 @@
 
 1. 从[下载](#下载)获取 DMG（Mac）或 APK（Android TV）并安装。
 2. **让 iPhone 与被控端接入同一 Wi-Fi**（关闭 AP 隔离）。
-3. **授予权限**——macOS 授予辅助功能；Android TV 开启网络 ADB 并在弹窗中点「始终允许」。详见下文。
+3. **授予权限**——macOS 授予辅助功能；Android TV 可根据所选输入驱动启用无障碍服务。
 4. **打开控制中心找到遥控器**：
    - 屏幕右上角向下滑动呼出**控制中心**，点击红圈标记的 **Apple TV 遥控器** 图标。
    - *(若控制中心未显示该图标，去 iOS **设置 → 控制中心**，在「更多控制」中添加「Apple TV 遥控器」即可)*。
-   - 顶部选择你的目标设备，提示配对码时输入 **`1111`** 即可开始使用。
+   - 顶部选择你的目标设备；在 Android TV 测试时，输入电视上显示的临时配对码。
 
 ### macOS
 
-安装后 macOS Gatekeeper 会拦截自签名应用，放行一次即可：
-
-```bash
-# 方式 A（推荐）：信任项目内置证书
-./scripts/import_certificate.sh Corvo_Development.p12
-
-# 方式 B：移除隔离属性
-xattr -dr com.apple.quarantine /Applications/AppleTVRemote.app
-```
+上面链接的桌面安装包来自上游。请采用 macOS 的正常安装保护并核对来源与签名；本次 Android 审查未认证桌面安装包。
 
 然后授予 **系统设置 → 隐私与安全性 → 辅助功能 → AppleTVRemote**（用命令行调试则勾选终端）。启动应用后即可通过菜单栏图标使用。
 
@@ -91,12 +83,7 @@ xattr -dr com.apple.quarantine /Applications/AppleTVRemote.app
 
 ### Android TV
 
-1. **开启开发者选项**：系统设置 → 关于 → 连续点击**内部版本号** 7 次。
-2. **开启 USB 调试与网络调试**：系统设置 → 系统 → 开发者选项。
-3. 安装并启动 APK。首次运行会弹出 Android 安全对话框——用电视遥控器勾选**「始终允许来自此计算机」**并点**允许**。（点拒绝会导致 `Unauthorized`，遥控失效。）
-4. *（可选兜底）*开启无障碍服务：主界面 → **ACCESSIBILITY SETTINGS** → 找到 **Apple TV Remote Receiver** → 打开。
-
-> **为什么需要 ADB？** Android 禁止普通应用向第三方影视 App 注入全局方向键 / 确认键。内置的 `dadb` 驱动连接 `127.0.0.1:5555`，直接派发 Linux keycode（本地回环实测 <8 ms）。无障碍服务无法独立完成这件事，只能作兜底与全局返回 / 主页动作。
+使用已签名的私有 QA APK 做实机测试，不要安装未签名构建。如果电视已安装使用其他签名的版本，请不要为了测试而卸载或覆盖它。从电视界面启动接收端，再从 iPhone 控制中心配对。在普通电视应用中验证方向和确认操作，然后验证重新连接。见[实机检查与发布说明](docs/ANDROID_RELEASE_GATE.md)。
 
 ---
 
@@ -139,27 +126,7 @@ adb shell am start -n com.corvofeng.fakeatv/.MainActivity
 
 ### Android 模拟器桥接
 
-在 Android Studio 的 Android TV AVD 中测试时使用（物理设备无法发现模拟器隔离的 NAT 子网 `10.0.2.15`）：
-
-```bash
-# 1. 启动 Android TV AVD（API 30+），用 adb devices 确认
-# 2. 安装接收端
-./scripts/build_android.sh
-adb -s emulator-5554 install -r android-tv/app/build/outputs/apk/debug/app-debug.apk
-adb -s emulator-5554 shell am start -n com.corvofeng.fakeatv/.MainActivity
-
-# 3. 启动桥接守护进程
-python3 scripts/bridge_emulator.py start        # 或 start -f（前台实时日志）
-python3 scripts/bridge_emulator.py status       # 端口转发与 mDNS 状态
-python3 scripts/bridge_emulator.py logs -f      # 跟踪日志
-python3 scripts/bridge_emulator.py stop         # 停止
-```
-
-随后在 iPhone → 控制中心 → Apple TV 遥控器 → 选择 **`Android TV Emulator`** → 输入电视上显示的配对码。
-
-桥接通过 `adb forward` 透传 `49152/49153/49154` 端口，并把 Bonjour 记录（`_mediaremotetv._tcp`、`_companion-link._tcp`）代理广播到物理 Wi-Fi，因此 iPhone 连接宿主机后会被透明路由到模拟器。
-
-![模拟器桥接工作流](docs/images/zh/emulator_operation_flow.svg)
+旧版模拟器桥接依赖旧的服务和端口，尚未验证它与此 Android 候选版的兼容性。请优先在自己的 Android TV 和 iPhone 上测试。
 
 ### macOS Web 控制面板（端口 8765）
 

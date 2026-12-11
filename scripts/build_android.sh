@@ -1,107 +1,97 @@
 #!/usr/bin/env bash
-set -e
+# Build the Android TV target without implicitly choosing a release identity.
+set +x
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-# Auto-detect Android Studio Java if JAVA_HOME is not set
-if [ -z "$JAVA_HOME" ]; then
-    if [ -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]; then
-        export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-        export PATH="$JAVA_HOME/bin:$PATH"
-    fi
-fi
-
-# Auto-detect Android SDK if ANDROID_HOME is not set
-if [ -z "$ANDROID_HOME" ]; then
-    if [ -d "$HOME/Library/Android/sdk" ]; then
-        export ANDROID_HOME="$HOME/Library/Android/sdk"
-        export PATH="$ANDROID_HOME/platform-tools:$PATH"
-    fi
-fi
-
-# Auto-detect Android NDK if ANDROID_NDK_HOME is not set or invalid
-if [ -z "$ANDROID_NDK_HOME" ] || [ ! -d "$ANDROID_NDK_HOME" ]; then
-    if [ -n "$ANDROID_NDK_ROOT" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
-        export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-    elif [ -n "$ANDROID_HOME" ] && [ -d "$ANDROID_HOME/ndk" ]; then
-        LATEST_NDK=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 | sort -V | tail -n1)
-        if [ -n "$LATEST_NDK" ]; then
-            export ANDROID_NDK_HOME="$LATEST_NDK"
-        fi
-    fi
-fi
-echo "Using ANDROID_NDK_HOME: ${ANDROID_NDK_HOME:-<unset>}"
-
-echo "=== Building atv-android native library ==="
-
-cd "$ROOT_DIR"
-
 BUILD_MODE="${1:-release-unsigned}"
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
 case "$BUILD_MODE" in
     release)
         : "${ATV_ANDROID_KEYSTORE:?explicit private Android release keystore required}"
         : "${ATV_ANDROID_KEYSTORE_PASSWORD:?set a private Android release password}"
-        test -f "$ATV_ANDROID_KEYSTORE" || { echo "Missing release keystore" >&2; exit 1; }
+        : "${ATV_ANDROID_SIGNER_SHA256:?set the expected public signing certificate SHA-256}"
+        test -f "$ATV_ANDROID_KEYSTORE" || die "Missing release keystore"
+        KEYSTORE="$(cd "$(dirname "$ATV_ANDROID_KEYSTORE")" && pwd)/$(basename "$ATV_ANDROID_KEYSTORE")"
+        EXPECTED="$(printf '%s' "$ATV_ANDROID_SIGNER_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+        [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || die "Expected signer SHA-256 must contain 64 hex digits"
         ;;
     release-unsigned|debug) ;;
-    *) echo "Use release-unsigned, release, or debug" >&2; exit 2 ;;
+    *) die "Use release-unsigned, release, or debug" ;;
 esac
-if command -v cargo-ndk &> /dev/null; then
-    echo "Found cargo-ndk, building arm64-v8a + armeabi-v7a release..."
-    cargo ndk -t arm64-v8a -t armeabi-v7a -o "$ROOT_DIR/android-tv/app/src/main/jniLibs" build --release -p atv-android
-else
-    echo "cargo-ndk not found. Checking standard cargo build..."
-    for TARGET in aarch64-linux-android armv7-linux-androideabi; do
-        case "$TARGET" in
-            aarch64-linux-android) ABI="arm64-v8a" ;;
-            armv7-linux-androideabi) ABI="armeabi-v7a" ;;
-        esac
-        JNILIBS_DIR="$ROOT_DIR/android-tv/app/src/main/jniLibs/$ABI"
-        mkdir -p "$JNILIBS_DIR"
-        cargo build --target "$TARGET" --release -p atv-android
-        cp "$ROOT_DIR/target/$TARGET/release/libatv_android.so" "$JNILIBS_DIR/"
-    done
+
+if [ -z "${JAVA_HOME:-}" ] && [ -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]; then
+    export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+fi
+if [ -n "${JAVA_HOME:-}" ]; then
+    export PATH="$JAVA_HOME/bin:$PATH"
 fi
 
-echo "Native libraries copied to: $ROOT_DIR/android-tv/app/src/main/jniLibs/"
+ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+export ANDROID_HOME
+[ -d "$ANDROID_HOME" ] || die "Set ANDROID_HOME to an installed Android SDK"
+if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+    if [ -n "${ANDROID_NDK_ROOT:-}" ]; then
+        ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+    elif [ -d "$ANDROID_HOME/ndk" ]; then
+        ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+    fi
+fi
+test -f "${ANDROID_NDK_HOME:-}/source.properties" || die "Set ANDROID_NDK_HOME to an installed Android NDK"
+export ANDROID_NDK_HOME
+command -v cargo-ndk >/dev/null || die "Install cargo-ndk and both Rust Android targets"
 
-# Locate and run llvm-strip if present to ensure smallest possible .so
-STRIP_BIN=""
-if [ -n "$ANDROID_HOME" ] && [ -d "$ANDROID_HOME/ndk" ]; then
-    STRIP_BIN=$(find "$ANDROID_HOME/ndk" -name "llvm-strip" 2>/dev/null | head -n1 || true)
+if [ "$BUILD_MODE" = release ]; then
+    APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+    test -x "$APKSIGNER" || die "Missing apksigner"
 fi
-if [ -z "$STRIP_BIN" ] && [ -n "$ANDROID_NDK_HOME" ] && [ -d "$ANDROID_NDK_HOME" ]; then
-    STRIP_BIN=$(find "$ANDROID_NDK_HOME" -name "llvm-strip" 2>/dev/null | head -n1 || true)
-fi
-if [ -n "$STRIP_BIN" ] && [ -x "$STRIP_BIN" ]; then
-    for SO in "$ROOT_DIR"/android-tv/app/src/main/jniLibs/*/libatv_android.so; do
-        [ -f "$SO" ] || continue
-        echo "Stripping symbols from $SO..."
-        "$STRIP_BIN" --strip-all "$SO" || true
-    done
-fi
+
+cd "$ROOT_DIR"
+echo "=== Building locked native libraries for Android API 26 ==="
+JNI_DIR="$ROOT_DIR/android-tv/app/src/main/jniLibs"
+# Stage native outputs away from Gradle; do not silently reuse a stale ABI.
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/fakeatv-android.XXXXXX")"
+PENDING=""
+cleanup() {
+    rm -rf -- "$STAGE"
+    if [ -n "$PENDING" ]; then rm -f -- "$PENDING"; fi
+}
+trap cleanup EXIT
+cargo ndk -P 26 -t arm64-v8a -t armeabi-v7a -o "$STAGE" build --locked --release -p atv-android
+for ABI in arm64-v8a armeabi-v7a; do
+    test -s "$STAGE/$ABI/libatv_android.so" || die "Missing native output for $ABI"
+    STRIP_BIN="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-strip | head -n 1 || true)"
+    if [ -x "$STRIP_BIN" ]; then
+        "$STRIP_BIN" --strip-all "$STAGE/$ABI/libatv_android.so"
+    fi
+    mkdir -p "$JNI_DIR/$ABI"
+    cp "$STAGE/$ABI/libatv_android.so" "$JNI_DIR/$ABI/libatv_android.so"
+done
 
 echo "=== Building Android TV APK ($BUILD_MODE) ==="
 cd "$ROOT_DIR/android-tv"
-
-if [ "$BUILD_MODE" != "debug" ]; then
-    ./gradlew assembleRelease
-    
-    UNSIGNED_APK="$ROOT_DIR/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk"
-    SIGNED_APK="$ROOT_DIR/android-tv/app/build/outputs/apk/release/FakeAtv-release.apk"
-    
-    if [ "$BUILD_MODE" = "release" ]; then
-        APKSIGNER=$(find "${ANDROID_HOME:?}/build-tools" -type f -name apksigner | sort -V | tail -1)
-        test -x "$APKSIGNER" || { echo "Missing apksigner" >&2; exit 1; }
-        "$APKSIGNER" sign --ks "$ATV_ANDROID_KEYSTORE" --ks-pass env:ATV_ANDROID_KEYSTORE_PASSWORD --out "$SIGNED_APK" "$UNSIGNED_APK"
-        "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK"
-    else
-        echo "Unsigned engineering candidate (not an installable release): $UNSIGNED_APK"
-    fi
-else
+if [ "$BUILD_MODE" = debug ]; then
     ./gradlew assembleDebug
+    exit 0
 fi
+./gradlew assembleRelease lintRelease
+OUT="$ROOT_DIR/android-tv/app/build/outputs/apk/release"
+UNSIGNED_APK="$OUT/app-release-unsigned.apk"
+test -s "$UNSIGNED_APK" || die "Gradle did not produce the unsigned APK"
 
-echo "Done!"
-
+if [ "$BUILD_MODE" = release ]; then
+    SIGNED_APK="$OUT/FakeAtv-release.apk"
+    PENDING="$(mktemp "$OUT/.FakeAtv-pending.XXXXXX")"
+    "$APKSIGNER" sign --v4-signing-enabled false --ks "$KEYSTORE" --ks-pass env:ATV_ANDROID_KEYSTORE_PASSWORD --out "$PENDING" "$UNSIGNED_APK"
+    REPORT="$(LC_ALL=C "$APKSIGNER" verify --verbose --print-certs "$PENDING")"
+    ACTUAL="$(printf '%s\n' "$REPORT" | sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')"
+    [ "$ACTUAL" = "$EXPECTED" ] || die "Release certificate does not match the expected fingerprint"
+    mv -f -- "$PENDING" "$SIGNED_APK"
+    PENDING=""
+    printf '%s\nVerified signed APK: %s\n' "$REPORT" "$SIGNED_APK"
+else
+    echo "Unsigned engineering candidate (not installable): $UNSIGNED_APK"
+fi

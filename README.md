@@ -25,7 +25,7 @@ Swipe down from the top-right corner to open Control Center, tap "Apple TV Remot
 
 ## Download
 
-Prebuilt binaries are attached to the [latest release](https://github.com/corvofeng/atv-core/releases/latest):
+Upstream desktop binaries are attached to the [upstream release](https://github.com/corvofeng/atv-core/releases/latest):
 
 | Platform | Download |
 | :--- | :--- |
@@ -44,7 +44,7 @@ Prefer to build it yourself? See [Build from source](#build-from-source).
 | :--- | :--- | :--- |
 | **Controller** | iPhone / iPad with the native **Apple TV Remote** in Control Center | No app install needed on the phone |
 | **macOS targets** | Apple Silicon & Intel Macs (menu bar app + CLI) | Requires Accessibility permission |
-| **Android targets** | Android TV, Google TV, TV boxes, emulators | Requires network ADB; see [limitations](#limitations) |
+| **Android candidate** | Android TV / Google TV, API 26+, ARM64 or ARMv7 | Real iPhone navigation and reconnect still need device testing; see [limitations](#limitations) |
 | **Network** | Controller and target on the same LAN | AP isolation / guest Wi-Fi must be off |
 
 **Tested on** <!-- TODO: fill in your actual test matrix, e.g. iOS 17.x / macOS 14 (Apple Silicon) / Sony Bravia Google TV, Xiaomi Box, emulator API 30 -->:
@@ -55,17 +55,17 @@ Prefer to build it yourself? See [Build from source](#build-from-source).
 
 ### Limitations
 
-- **Android TV needs network ADB.** Android blocks ordinary apps from injecting D-pad / Select keys into other apps, so key injection relies on a local ADB channel. The Accessibility Service is only a fallback and handles global actions (Back / Home). Full setup: [Android TV prerequisites](#android-tv).
-- **Android pairing:** start the receiver on the TV, then enter the code shown there into the iPhone.
+- **Android input depends on the selected driver.** Accessibility supports available system actions and eligible focused UI controls; it cannot guarantee D-pad or Select in every third-party TV app. Treat a successful Back/Home as separate from full navigation. Do not expose debugging ports to test discovery or pairing.
+- **Android pairing:** start the receiver on the TV, then enter the temporary code shown there into the iPhone. The Android branch does not advertise MRP/Now Playing and is not an AirPlay video receiver.
 - The macOS app is signed with a self-signed certificate, so Gatekeeper will warn on first launch. See [macOS prerequisites](#macos).
 
 ---
 
 ## Quick start
 
-1. **Install** the DMG (Mac) or APK (Android TV) from [Download](#download).
+1. **Install** the upstream DMG for Mac or follow the [private candidate guide](docs/ANDROID_RELEASE_GATE.md) for Android TV.
 2. **Put your iPhone and the target on the same Wi-Fi** (AP isolation off).
-3. **Grant permissions** — Accessibility on macOS; network ADB + the on-screen "Always allow" prompt on Android TV. Details below.
+3. **Grant only the intended access.** On Android TV, start with the on-screen receiver controls and Android Accessibility if you choose that driver.
 4. **Open Control Center to find the Remote**:
    - Swipe down from the top-right corner of your screen to open **Control Center**, then tap the circled **Apple TV Remote** icon.
    - *(If the icon is not in Control Center, go to iOS **Settings → Control Center** and add "Apple TV Remote" from "More Controls")*.
@@ -73,15 +73,7 @@ Prefer to build it yourself? See [Build from source](#build-from-source).
 
 ### macOS
 
-After installing, macOS Gatekeeper will flag the self-signed app. Clear it once:
-
-```bash
-# Option A (recommended): trust the bundled certificate
-./scripts/import_certificate.sh Corvo_Development.p12
-
-# Option B: strip the quarantine attribute
-xattr -dr com.apple.quarantine /Applications/AppleTVRemote.app
-```
+Desktop packages linked above are upstream artifacts. Use normal macOS installation safeguards and verify the source and signature; this Android review does not certify the desktop downloads.
 
 Then grant **System Settings → Privacy & Security → Accessibility → AppleTVRemote** (or your terminal if running the CLI). Launch the app and use the menu bar icon.
 
@@ -93,16 +85,13 @@ Download and extract `AppleTVRemote-windows-x86_64.zip` (or run `AppleTVRemote-w
 
 ### Android TV
 
-1. **Enable developer options**: Settings → About → tap **Build Number** 7 times.
-2. **Enable USB Debugging and Network Debugging**: Settings → System → Developer Options.
-3. Install and launch the APK. On first run, an Android security dialog appears — with the TV remote, check **"Always allow from this computer"** and tap **Allow**. (Rejecting it causes an `Unauthorized` error and no input.)
-4. *(Optional fallback)* Enable the Accessibility Service: main dashboard → **ACCESSIBILITY SETTINGS** → find **Apple TV Remote Receiver** → turn it On.
-
-> **Why ADB?** Android prevents regular apps from injecting global D-pad / Select keys into third-party streaming apps. The bundled `dadb` driver connects to `127.0.0.1:5555` and dispatches Linux keycodes directly (measured <8 ms over local loopback). The Accessibility Service can't do this on its own — it only serves as a fallback and for global Back / Home actions.
+Use the signed QA APK for a private hardware test, not the unsigned package made by the build script. Do not remove or overwrite another installation to make a differently signed APK install. Start the receiver from its own screen. Test discovery and pairing first, then move focus and select an item in an ordinary TV app. Close and reopen the iPhone remote and check reconnect. See [the release checklist](docs/ANDROID_RELEASE_GATE.md) for the controls and limitations to record.
 
 ---
 
 ## Key & gesture mapping
+
+Android mappings below describe intended behavior when the selected device driver implements the action. They are not a device compatibility matrix.
 
 | Apple TV Remote action | Android TV | macOS |
 | :--- | :--- | :--- |
@@ -141,27 +130,7 @@ adb shell am start -n com.corvofeng.fakeatv/.MainActivity
 
 ### Android emulator bridge
 
-For testing in an Android Studio Android TV AVD (physical devices can't discover the emulator's isolated NAT subnet, `10.0.2.15`):
-
-```bash
-# 1. Launch an Android TV AVD (API 30+), verify with: adb devices
-# 2. Install the receiver
-./scripts/build_android.sh
-adb -s emulator-5554 install -r android-tv/app/build/outputs/apk/debug/app-debug.apk
-adb -s emulator-5554 shell am start -n com.corvofeng.fakeatv/.MainActivity
-
-# 3. Start the bridge daemon
-python3 scripts/bridge_emulator.py start        # or: start -f (foreground, live logs)
-python3 scripts/bridge_emulator.py status       # port-forward & mDNS state
-python3 scripts/bridge_emulator.py logs -f      # tail logs
-python3 scripts/bridge_emulator.py stop         # stop daemon
-```
-
-Then pair from iPhone → Control Center → Apple TV Remote → **`Android TV Emulator`** → enter the code shown on the TV.
-
-The bridge forwards ports `49152/49153/49154` via `adb forward` and proxies the Bonjour records (`_mediaremotetv._tcp`, `_companion-link._tcp`) onto the physical Wi-Fi, so the iPhone connects to the host and is transparently routed to the emulator.
-
-![Emulator bridge workflow](docs/images/en/emulator_operation_flow.svg)
+The legacy emulator bridge is not a substitute for the private Android release test. It assumes older discovery services/ports; this candidate has not been validated with that bridge. Test the final receiver on a personally controlled TV and iPhone instead.
 
 ### macOS Web Inspector (port 8765)
 
@@ -197,7 +166,7 @@ The Companion Link protocol streams high-frequency delta coordinates. `atv-core`
 
 ![Driver hierarchy & permissions](docs/images/en/prerequisites_and_permissions.svg)
 
-- **Android** — Primary: `dadb` loopback to `127.0.0.1:5555` for direct keycode dispatch. Fallback: Accessibility Service for global window actions.
+- **Android** — Driver support varies by device. Accessibility uses Android system actions and eligible focused UI controls; the explicit local drivers are for compatible owner-controlled test setups.
 - **macOS** — Accessibility API (`CGEvent`) for cursor/keystrokes; CoreAudio / MediaRemote for hardware volume and media HUD.
 
 ### Android TV dashboard & configuration
@@ -207,7 +176,7 @@ The Companion Link protocol streams high-frequency delta coordinates. `atv-core`
 | ![Main dashboard](docs/images/en/android_tv_main_screen_ready.png) | ![Injection mode](docs/images/en/android_tv_injection_mode_dialog.png) | ![Menu key binding](docs/images/en/android_tv_menu_binding_dialog.png) |
 
 - **Driver health** for `/dev/input/event*`, local `dadb` (`127.0.0.1:5555`), and `AtvAccessibilityService`.
-- **Injection strategy**: *Local ADB Only*, *Accessibility Only*, *ADB Preferred (Accessibility fallback)*, or *Hardware Preferred*.
+- **Input mode:** use the receiver’s settings to select an available driver; basic pairing does not require network debugging.
 - **Menu key rebinding**: remap Play/Pause, Home, or Mute to `KEYCODE_MENU` for legacy TV apps.
 
 **Accessibility setup screens:**
