@@ -329,6 +329,8 @@ async fn main() {
     println!("Device ID   : {}", identity.device_id);
     println!("Server UUID : {}", identity.server_identifier);
     println!("PIN Code    : {:04}", server.config().pin);
+    // The local macOS wrapper reads this line from a pipe, not a terminal.
+    let _ = std::io::Write::flush(&mut std::io::stdout());
 
     let (init_speed, init_accel, init_verbose) = delegate.get_touchpad_settings();
     let initial_mode_str = match TrackpadMode::from_u8(trackpad_mode.load(std::sync::atomic::Ordering::SeqCst)) {
