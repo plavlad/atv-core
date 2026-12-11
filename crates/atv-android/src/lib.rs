@@ -212,14 +212,14 @@ pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeStartServer(
     let path=std::path::PathBuf::from(path);
     if !path.is_absolute() || !(1000..=9999).contains(&pin) { return JNI_FALSE; }
     let delegate = Arc::new(JniDelegate::new(jvm, global_callback));
-    let mut config = AtvConfig::default();
-    config.name = device_name;
-    config.ui_port = None;
-    config.controller_store=Some(path);
-    config.private_key=Some(seed);
-    config.pin = pin as u32;
-    config.device_id = device_id_str;
-    config.server_identifier = server_id_str;
+    // Android supplies its own private seed and preferences. Never consult or
+    // initialize desktop machine identity or settings on the native startup path.
+    let mut config = AtvConfig {
+        name: device_name, pin: pin as u32, ip: None, ui_port: None,
+        mouse_mode: false, trackpad_mode: atv_core::TrackpadMode::Direction,
+        mouse_speed: atv_core::DEFAULT_MOUSE_SPEED, controller_store: Some(path),
+        private_key: Some(seed), device_id: device_id_str, server_identifier: server_id_str,
+    };
     if let Some(ref s) = local_ip_str {
         if let Ok(ip) = s.parse::<Ipv4Addr>() {
             info!("using explicit local IP from Android: {ip}");

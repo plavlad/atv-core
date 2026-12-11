@@ -16,6 +16,7 @@ mod tray;
 mod windows;
 mod android_adb;
 mod print;
+mod pairing_store;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
@@ -38,7 +39,7 @@ fn usage() -> ! {
            --name <NAME>                  Device name shown in iOS Remote (default: Computer Name on macOS, else \"Mac Remote\")\n\
            --device-id <MAC>              Hardware / MAC device ID (default: auto-detected hardware MAC)\n\
            --server-id <UUID>             Unique Server UUID (default: auto-detected hardware UUID)\n\
-           --pin <PIN>                    4-digit pairing PIN (default: 1111)\n\
+           --pin <PIN>                    Override the fresh 4-digit pairing PIN shown at startup\n\
            --ip <IPV4>                    Local IPv4 to advertise (auto-detected if omitted)\n\
            --mouse                        Initial mode: Trackpad mouse (default on macOS)\n\
            --direction, --dpad            Initial mode: Direction keys (D-pad)\n\
@@ -47,7 +48,7 @@ fn usage() -> ! {
            --speed <FLOAT>                Initial mouse speed multiplier (default: 0.5)\n\
            --verbose-events               Enable verbose terminal logging for buttons and events (default: quiet debug)\n\
            --debug, -d                    Enable debug-level logging for all protocol packets\n\
-           --ui-port <PORT>               Debug Web UI port (default: 8765)\n\
+           --ui-port <PORT>               Enable the loopback Debug Web UI on this port (default: disabled)\n\
            --no-ui                        Disable Debug Web UI\n\
            --open                         Automatically open Debug UI in default browser (default on Windows)\n\
            --no-open                      Do not open Debug UI automatically\n\
@@ -249,7 +250,16 @@ async fn main() {
     #[cfg(not(windows))]
     log.init();
 
-    let args = parse_args();
+    let mut args = parse_args();
+    let pairing = pairing_store::configure(&mut args.config).unwrap_or_else(|e| {
+        eprintln!("Cannot open private receiver pairing storage: {e}");
+        #[cfg(windows)]
+        tray::message_box(&format!("Cannot open private receiver pairing storage: {e}"));
+        exit(1);
+    });
+    if pairing {
+        eprintln!("New private desktop receiver identity. Previously paired iPhones must pair again using the displayed PIN.");
+    }
     let trackpad_mode = Arc::new(std::sync::atomic::AtomicU8::new(args.config.trackpad_mode as u8));
     let mouse_mode = Arc::new(std::sync::atomic::AtomicBool::new(args.config.mouse_mode));
     let open_browser = args.open_browser;

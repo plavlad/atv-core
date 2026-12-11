@@ -47,7 +47,7 @@ pub fn default_device_name() -> String {
 }
 
 /// Server configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AtvConfig {
     /// Device name shown in Apple TV Remote.
     pub name: String,
@@ -73,6 +73,17 @@ pub struct AtvConfig {
     pub private_key: Option<[u8; 32]>,
 }
 
+impl std::fmt::Debug for AtvConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtvConfig")
+            .field("name", &self.name)
+            .field("ip", &self.ip)
+            .field("trackpad_mode", &self.trackpad_mode)
+            .field("ui_port", &self.ui_port)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for AtvConfig {
     fn default() -> Self {
         let identity = DeviceIdentity::detect();
@@ -90,7 +101,7 @@ impl Default for AtvConfig {
             });
         Self {
             name: identity.name,
-            pin: 1111,
+            pin: rand::Rng::gen_range(&mut rand::rngs::OsRng, 1000..=9999),
             ip: None,
             mouse_mode: initial_mode.is_mouse(),
             trackpad_mode: initial_mode,
@@ -178,6 +189,9 @@ impl AtvServer {
     ) -> Result<Self> {
         if config.pin > 9999 {
             return Err(Error::Protocol("pin must be between 0000 and 9999".into()));
+        }
+        if config.controller_store.is_some() && config.private_key.is_none() {
+            return Err(Error::Protocol("persistent controller trust requires a receiver identity key".into()));
         }
         let identity = DeviceIdentity::from_config(&config);
         let mut config = config;

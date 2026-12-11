@@ -15,7 +15,7 @@ use crate::server::AtvConfig;
 pub const DEFAULT_FALLBACK_NAME: &str = "Mac Remote";
 
 /// Full device identity used for Bonjour advertisement and Companion Link pairing.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeviceIdentity {
     /// Device name displayed in iOS Control Center / Apple TV Remote
     pub name: String,
@@ -31,6 +31,16 @@ pub struct DeviceIdentity {
     pub private_key: [u8; 32],
 }
 
+impl std::fmt::Debug for DeviceIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceIdentity")
+            .field("name", &self.name)
+            .field("device_id", &self.device_id)
+            .field("server_identifier", &self.server_identifier)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DeviceIdentity {
     /// Auto-detect the identity of the current machine.
     pub fn detect() -> Self {
@@ -40,7 +50,8 @@ impl DeviceIdentity {
         });
         let (device_id, mac_bytes) = detect_mac_address(&server_identifier);
         let unique_id = server_identifier.replace('-', "").to_uppercase();
-        let private_key = derive_private_key(&server_identifier);
+        // No caller-supplied storage here: this detected identity is ephemeral.
+        let private_key = rand::random();
 
         Self {
             name,
@@ -55,33 +66,22 @@ impl DeviceIdentity {
     /// Resolve identity from `AtvConfig`, filling any missing or empty fields
     /// with the auto-detected per-device identity.
     pub fn from_config(config: &AtvConfig) -> Self {
-        let detected = Self::detect();
-
+        // A fully configured Android receiver needs no host commands or files.
+        let fallback = std::cell::OnceCell::new();
+        let fallback = || fallback.get_or_init(Self::detect);
         let name = if config.name.trim().is_empty() {
-            detected.name
+            fallback().name.clone()
         } else {
             config.name.clone()
         };
-
-        let server_identifier = match &config.server_identifier {
-            Some(id) if !id.trim().is_empty() => id.trim().to_uppercase(),
-            _ => detected.server_identifier,
-        };
-
-        let (device_id, mac_bytes) = match &config.device_id {
-            Some(dev_id) if !dev_id.trim().is_empty() => {
-                let trimmed = dev_id.trim();
-                let bytes = parse_mac_address(trimmed).unwrap_or(detected.mac_bytes);
-                (trimmed.to_uppercase(), bytes)
-            }
-            _ => (detected.device_id, detected.mac_bytes),
-        };
-
+        let server_identifier = config.server_identifier.as_deref()
+            .map(str::trim).filter(|s| !s.is_empty())
+            .map(str::to_uppercase).unwrap_or_else(|| fallback().server_identifier.clone());
+        let mac_bytes = config.device_id.as_deref().map(str::trim).and_then(parse_mac_address)
+            .unwrap_or_else(|| fallback().mac_bytes);
+        let device_id = format_mac(&mac_bytes);
         let unique_id = server_identifier.replace('-', "").to_uppercase();
-
-        let private_key = config
-            .private_key
-            .unwrap_or_else(|| derive_private_key(&server_identifier));
+        let private_key = config.private_key.unwrap_or_else(rand::random);
 
         Self {
             name,
@@ -313,29 +313,9 @@ pub fn detect_mac_address(server_uuid: &str) -> (String, [u8; 6]) {
     (format_mac(&bytes), bytes)
 }
 
-/// Derive a deterministic 32-byte persistent private key seed from the machine's UUID.
-pub fn derive_private_key(server_uuid: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"atv-private-key-v1:");
-    hasher.update(server_uuid.as_bytes());
-    let digest = hasher.finalize();
-
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
-    key
-}
-
 /// Parse a MAC address string (with ':' or '-' delimiters, or 12 raw hex chars) into 6 bytes.
 pub fn parse_mac_address(s: &str) -> Option<[u8; 6]> {
-    let clean = s.replace([':', '-'], "");
-    if clean.len() != 12 {
-        return None;
-    }
-    let mut bytes = [0u8; 6];
-    for i in 0..6 {
-        bytes[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(bytes)
+    hex::decode(s.replace([':', '-'], "")).ok()?.try_into().ok()
 }
 
 /// Format 6 bytes as standard colon-delimited uppercase MAC address.
@@ -409,15 +389,19 @@ mod tests {
     }
 
     #[test]
-    fn test_device_identity_deterministic() {
-        let uuid = "F232C260-003A-5396-99D1-F8164BB03DF2";
-        let key1 = derive_private_key(uuid);
-        let key2 = derive_private_key(uuid);
-        assert_eq!(key1, key2);
-
-        let diff_uuid = "12345678-1234-1234-1234-123456789ABC";
-        let key3 = derive_private_key(diff_uuid);
-        assert_ne!(key1, key3);
+    fn explicit_receiver_identity_does_not_depend_on_the_host() {
+        let config = AtvConfig {
+            name: "test TV".into(), pin: 2345, ip: None,
+            mouse_mode: false, trackpad_mode: crate::TrackpadMode::Direction,
+            ui_port: None, controller_store: None, mouse_speed: 0.5,
+            device_id: Some("02-AB-CD-31-50-65".into()),
+            server_identifier: Some("deb0f00d-abcd-4891-a888-d470eeeeabcd".into()),
+            private_key: Some([42;32]),
+        };
+        let identity = DeviceIdentity::from_config(&config);
+        assert_eq!(identity.private_key, [42; 32]);
+        assert_eq!(identity.device_id, "02:AB:CD:31:50:65");
+        assert_eq!(identity.unique_id, "DEB0F00DABCD4891A888D470EEEEABCD");
     }
 
     #[test]
