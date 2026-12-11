@@ -5,6 +5,8 @@ Apple TV Remote - Android Emulator Bridge for macOS
 Bridges Apple TV Remote protocol traffic from your physical Wi-Fi network
 into the Android TV emulator via ADB port forwarding and macOS mDNS (Bonjour).
 
+Foreground sessions: stop with Ctrl-C in the terminal that launched the bridge.
+
 Usage:
     python3 scripts/bridge_emulator.py start [-f|--foreground] [-s SERIAL] [--name NAME] [--port PORT]
     python3 scripts/bridge_emulator.py stop
