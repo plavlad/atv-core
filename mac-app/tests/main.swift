@@ -29,8 +29,15 @@ require(parser.consume(Data("PIN Code: 1234\n".utf8)) == "1234", "recover at nex
 let sh = URL(fileURLWithPath: "/bin/sh")
 let manager = ProcessManager(executable: { sh },
                              arguments: ["-c", "printf 'PIN Code    : 0123\\n'; exec /bin/sleep 20"])
+// A separate fixture shares the production executable name but isn't owned
+// by this manager. Name-based sweeping would affect this harmless sentinel.
+let fixtureDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+try FileManager.default.createDirectory(at: fixtureDirectory, withIntermediateDirectories: false)
+defer { try? FileManager.default.removeItem(at: fixtureDirectory) }
+let namedSleeper = fixtureDirectory.appendingPathComponent("atv-cli")
+try FileManager.default.createSymbolicLink(at: namedSleeper, withDestinationURL: URL(fileURLWithPath: "/bin/sleep"))
 let sibling = Process()
-sibling.executableURL = URL(fileURLWithPath: "/bin/sleep")
+sibling.executableURL = namedSleeper
 sibling.arguments = ["20"]
 try sibling.run()
 defer { if sibling.isRunning { sibling.terminate(); sibling.waitUntilExit() } }
@@ -54,4 +61,16 @@ require(!completed(missing.startService) && missing.lastIssue != nil, "missing b
 let failure = ProcessManager(executable: { URL(fileURLWithPath: "/usr/bin/false") }, arguments: [])
 require(!completed(failure.startService), "exiting immediately must not report successful startup")
 require(!failure.isProcessAlive && failure.lastIssue != nil, "startup failure summary")
-print("OK: PIN parsing, process lifecycle, restart, ownership, failure, shutdown")
+// An unresponsive child must not freeze the menu or cause a second launch.
+// The fixture ignores TERM and finishes by itself in four seconds.
+let resistant = ProcessManager(executable: { sh },
+    arguments: ["-c", "trap '' TERM; printf 'PIN Code    : 4567\\n'; exec /bin/sleep 4"])
+require(completed(resistant.startService), "resistant fixture starts")
+wait({ resistant.pairingPIN == "4567" }, "fixture installed TERM handler")
+let originalPID = resistant.currentPID
+var heartbeat = false
+DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { heartbeat = true }
+require(!completed(resistant.restartService), "restart must fail rather than duplicate a live child")
+require(heartbeat && resistant.currentPID == originalPID, "menu stayed responsive and retained ownership")
+wait({ !resistant.isProcessAlive }, "fixture ended naturally")
+print("OK: PIN parsing, process lifecycle, restart, ownership, slow exit, failure, shutdown")
