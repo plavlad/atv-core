@@ -1,9 +1,6 @@
 //! Server: TCP listeners and Bonjour (mDNS) advertisement.
 //!
-//! Ported from `fake_atv.py`'s `main()`: three services with the exact TXT
-//! records iOS expects (`rpFl=0x36782` etc. gate features like the volume
-//! keys), the MRP port answering minimal framing, and the AirPlay port
-//! answering HTTP "OK".
+//! Advertises Companion and a minimal AirPlay discovery endpoint. MRP is disabled.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -12,10 +9,10 @@ use std::time::Duration;
 
 #[cfg(not(target_os = "macos"))]
 use mdns_sd::{ServiceDaemon, ServiceInfo};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use sha2::{Digest, Sha256};
@@ -126,9 +123,27 @@ pub struct AtvServer {
     #[cfg(target_os = "macos")]
     dns_sd_children: Vec<tokio::process::Child>,
     #[cfg(not(target_os = "macos"))]
-    mdns: ServiceDaemon,
-    #[cfg(not(target_os = "macos"))]
-    mdns_fullnames: Vec<String>,
+    mdns: AdvertisedMdns,
+}
+
+// On drop or partial startup failure, withdraw exactly the services we
+// successfully registered. A ServiceDaemon owns a background thread.
+#[cfg(not(target_os = "macos"))]
+struct AdvertisedMdns {
+    daemon: ServiceDaemon,
+    fullnames: Vec<String>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for AdvertisedMdns {
+    fn drop(&mut self) {
+        for name in &self.fullnames {
+            if let Err(e) = self.daemon.unregister(name) {
+                warn!("mDNS unregister failed for {name}: {e}");
+            }
+        }
+        if let Err(e) = self.daemon.shutdown() { warn!("mDNS shutdown failed: {e}"); }
+    }
 }
 
 impl AtvServer {
@@ -214,7 +229,7 @@ impl AtvServer {
         if let Some(ui_p) = config.ui_port {
             match TcpListener::bind((Ipv4Addr::LOCALHOST, ui_p)).await {
                 Ok(ui_listener) => {
-                    actual_ui_port = Some(ui_p);
+                    actual_ui_port = Some(ui_listener.local_addr()?.port());
                     tasks.push(tokio::spawn(ui_loop(
                         ui_listener,
                         inspector.clone(),
@@ -315,6 +330,7 @@ impl AtvServer {
                 for (k, v) in properties {
                     cmd.arg(format!("{k}={v}"));
                 }
+                cmd.kill_on_drop(true);
                 cmd.stdout(std::process::Stdio::null());
                 cmd.stderr(std::process::Stdio::null());
                 match cmd.spawn() {
@@ -331,12 +347,13 @@ impl AtvServer {
         }
 
         #[cfg(not(target_os = "macos"))]
-        let mdns = ServiceDaemon::new().map_err(|e| Error::Mdns(e.to_string()))?;
-        #[cfg(not(target_os = "macos"))]
-        let mut mdns_fullnames = Vec::new();
+        let mut mdns = AdvertisedMdns {
+            daemon: ServiceDaemon::new().map_err(|e| Error::Mdns(e.to_string()))?,
+            fullnames: Vec::new(),
+        };
         #[cfg(not(target_os = "macos"))]
         {
-            let host_name = format!("{}.local.", identity.name.replace(' ', "-"));
+            let host_name = format!("fakeatv-{}.local.", hex::encode(identity.mac_bytes));
             for (service_type, port, properties) in services {
                 let info = ServiceInfo::new(
                     service_type,
@@ -347,8 +364,9 @@ impl AtvServer {
                     &properties[..],
                 )
                 .map_err(|e| Error::Mdns(e.to_string()))?;
-                mdns_fullnames.push(info.get_fullname().to_string());
-                mdns.register(info).map_err(|e| Error::Mdns(e.to_string()))?;
+                let name = info.get_fullname().to_string();
+                mdns.daemon.register(info).map_err(|e| Error::Mdns(e.to_string()))?;
+                mdns.fullnames.push(name);
                 info!("registered {}.{service_type} on {ip}:{port}", identity.name);
             }
         }
@@ -383,8 +401,6 @@ impl AtvServer {
             dns_sd_children,
             #[cfg(not(target_os = "macos"))]
             mdns,
-            #[cfg(not(target_os = "macos"))]
-            mdns_fullnames,
         })
     }
 
@@ -486,20 +502,8 @@ impl AtvServer {
         }
 
         #[cfg(not(target_os = "macos"))]
-        {
-            for fullname in &self.mdns_fullnames {
-                if let Err(e) = self.mdns.unregister(fullname) {
-                    warn!("mDNS unregister failed for {fullname}: {e}");
-                }
-            }
-            if let Err(e) = self.mdns.shutdown() {
-                warn!("mDNS shutdown failed: {e}");
-            }
-        }
+        drop(self.mdns);
 
-        for task in &self.tasks {
-            task.abort();
-        }
         for task in self.tasks {
             let _ = task.await;
         }
@@ -559,42 +563,18 @@ async fn companion_loop(
     inspector: Arc<InspectorHub>,
     trackpad_mode: Arc<AtomicU8>,
     mouse_mode: Arc<AtomicBool>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
     let mut registry = DeviceRegistry::new(Duration::from_secs(24 * 3600));
     registry.trust = trust;
     let registry = Arc::new(Mutex::new(registry));
     let active_tracker = Arc::new(Mutex::new(ActiveConnectionTracker::new()));
-    let connections = Arc::new(tokio::sync::Semaphore::new(8));
-
-    loop {
-        let stream = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
-                Err(e) => {
-                    warn!("companion accept failed: {e}");
-                    continue;
-                }
-            },
-            _ = shutdown.changed() => break,
-        };
-        let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
-        let identity = identity.clone();
-        let delegate = delegate.clone();
-        let inspector = inspector.clone();
-        let trackpad_mode = trackpad_mode.clone();
-        let mouse_mode = mouse_mode.clone();
-        let registry = registry.clone();
-        let active_tracker = active_tracker.clone();
-        let mut client_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            tokio::select! {
-                _ = handle_companion(stream, identity, pin, delegate, inspector, trackpad_mode, mouse_mode, registry, active_tracker) => {},
-                _ = client_shutdown.changed() => {},
-            }
-        });
-    }
+    serve_clients(listener, shutdown, 8, "Companion", move |stream| {
+        handle_companion(
+            stream, identity.clone(), pin, delegate.clone(), inspector.clone(),
+            trackpad_mode.clone(), mouse_mode.clone(), registry.clone(), active_tracker.clone(),
+        )
+    }).await;
 }
 
 async fn handle_companion(
@@ -746,27 +726,14 @@ async fn ui_loop(
     trackpad_mode: Arc<AtomicU8>,
     mouse_mode: Arc<AtomicBool>,
     device_name: String,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
-    loop {
-        let stream = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
-                Err(e) => {
-                    warn!("UI accept failed: {e}");
-                    continue;
-                }
-            },
-            _ = shutdown.changed() => break,
-        };
-        let inspector = inspector.clone();
-        let delegate = delegate.clone();
-        let media_hub = media_hub.clone();
-        let trackpad_mode = trackpad_mode.clone();
-        let mouse_mode = mouse_mode.clone();
-        let device_name = device_name.clone();
-        tokio::spawn(handle_ui_client(stream, inspector, delegate, media_hub, trackpad_mode, mouse_mode, device_name));
-    }
+    serve_clients(listener, shutdown, 8, "Debug UI", move |stream| {
+        handle_ui_client(
+            stream, inspector.clone(), delegate.clone(), media_hub.clone(),
+            trackpad_mode.clone(), mouse_mode.clone(), device_name.clone(),
+        )
+    }).await;
 }
 
 fn escape_json(s: &str) -> String {
@@ -1158,67 +1125,54 @@ fn extract_bool_from_json(json: &str, key: &str) -> Option<bool> {
     }
 }
 
-async fn mrp_loop(
-    listener: TcpListener,
-    identity: DeviceIdentity,
-    delegate: Arc<dyn AtvDelegate>,
-    media_hub: Arc<MediaHub>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    loop {
-        let stream = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
-                Err(e) => {
-                    warn!("MRP accept failed: {e}");
-                    continue;
-                }
-            },
-            _ = shutdown.changed() => break,
-        };
-        let identity = identity.clone();
-        let delegate = delegate.clone();
-        let media_hub = media_hub.clone();
-        let client_shutdown = shutdown.clone();
-        tokio::spawn(crate::mrp::handle_mrp_client(
-            stream,
-            identity,
-            delegate,
-            media_hub,
-            client_shutdown,
-        ));
-    }
-}
-
 async fn airplay_loop(
     listener: TcpListener,
     identity: DeviceIdentity,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
+    serve_clients(listener, shutdown, 8, "AirPlay", move |stream| {
+        handle_airplay(stream, identity.clone())
+    }).await;
+}
+
+/// Own every accepted connection for exactly the listener's lifetime. In
+/// particular a debug SSE stream must not retain an old delegate after Stop.
+async fn serve_clients<F, Fut>(
+    listener: TcpListener, mut shutdown: watch::Receiver<bool>, max: usize,
+    label: &str, mut handle: F,
+) where
+    F: FnMut(TcpStream) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut clients = JoinSet::new();
     loop {
-        let stream = tokio::select! {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            Some(result) = clients.join_next(), if !clients.is_empty() => {
+                if let Err(e) = result { warn!("{label} client ended: {e}"); }
+            }
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok((stream, _)) if clients.len() < max => { clients.spawn(handle(stream)); }
+                Ok(_) => {}
                 Err(e) => {
-                    warn!("AirPlay accept failed: {e}");
-                    continue;
+                    warn!("{label} accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
-            _ = shutdown.changed() => break,
-        };
-        tokio::spawn(handle_airplay(stream, identity.clone()));
+        }
     }
+    clients.shutdown().await;
 }
 
 async fn handle_airplay(mut stream: TcpStream, identity: DeviceIdentity) {
     let peer = peer_string(&stream);
     debug!("AirPlay client connected: {peer}");
-    let mut buf = [0u8; 4096];
-    let n = match stream.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
+    let header = match tokio::time::timeout(Duration::from_secs(5), read_discovery_header(&mut stream)).await {
+        Ok(Some(header)) => header,
         _ => return,
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&header);
 
     let is_rtsp = req.starts_with("GET ") && req.contains("RTSP/1.0");
     let proto = if is_rtsp { "RTSP/1.0" } else { "HTTP/1.1" };
@@ -1232,6 +1186,48 @@ async fn handle_airplay(mut stream: TcpStream, identity: DeviceIdentity) {
         }
     }
 
+    let plist = airplay_info_plist(&identity);
+
+    let response = format!(
+        "{proto} 200 OK\r\n\
+        {cseq_header}\
+        Content-Type: text/x-apple-plist+xml\r\n\
+        Content-Length: {}\r\n\
+        Server: AirTunes/715.2\r\n\
+        \r\n\
+        {plist}",
+        plist.len()
+    );
+
+    use tokio::io::AsyncWriteExt;
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+// The first read is not necessarily a complete HTTP/RTSP header.
+async fn read_discovery_header(reader: &mut (impl AsyncRead + Unpin)) -> Option<Vec<u8>> {
+    let mut buf = [0; 4096];
+    let mut n = 0;
+    while n < buf.len() {
+        let count = reader.read(&mut buf[n..]).await.ok()?;
+        if count == 0 { return None; }
+        let start = n.saturating_sub(3);
+        n += count;
+        if let Some(end) = buf[start..n].windows(4).position(|w| w == b"\r\n\r\n") {
+            return Some(buf[..start + end + 4].to_vec());
+        }
+    }
+    None
+}
+
+fn xml_text(s: &str) -> String {
+    // Character data, not an attribute. Replace characters XML 1.0 cannot represent.
+    s.chars().map(|c| match c {
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}' => c,
+        _ => '\u{fffd}',
+    }).collect::<String>().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn airplay_info_plist(identity: &DeviceIdentity) -> String {
     let pk = {
         let mut h = sha2::Sha256::new();
         h.update(b"pk:");
@@ -1239,7 +1235,7 @@ async fn handle_airplay(mut stream: TcpStream, identity: DeviceIdentity) {
         hex::encode(&h.finalize()[..16])
     };
 
-    let plist = format!(
+    format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
         <plist version=\"1.0\">\n\
@@ -1268,27 +1264,13 @@ async fn handle_airplay(mut stream: TcpStream, identity: DeviceIdentity) {
             <integer>2</integer>\n\
         </dict>\n\
         </plist>",
-        identity.device_id,
+        xml_text(&identity.device_id),
         DEVICE_MODEL,
-        identity.name,
-        identity.server_identifier,
+        xml_text(&identity.name),
+        xml_text(&identity.server_identifier),
         pk,
         SOURCE_VERSION,
-    );
-
-    let response = format!(
-        "{proto} 200 OK\r\n\
-        {cseq_header}\
-        Content-Type: text/x-apple-plist+xml\r\n\
-        Content-Length: {}\r\n\
-        Server: AirTunes/715.2\r\n\
-        \r\n\
-        {plist}",
-        plist.len()
-    );
-
-    use tokio::io::AsyncWriteExt;
-    let _ = stream.write_all(response.as_bytes()).await;
+    )
 }
 
 fn peer_string(stream: &TcpStream) -> String {
@@ -1298,3 +1280,52 @@ fn peer_string(stream: &TcpStream) -> String {
         .unwrap_or_else(|_| "?".into())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn airplay_plist_roundtrips_a_display_name() {
+        let identity = DeviceIdentity {
+            name: "Кино & TV <home>".into(), device_id: "02:22:33:44:55:66".into(),
+            mac_bytes: [0; 6], server_identifier: "demo".into(), unique_id: "demo".into(),
+            private_key: [0; 32],
+        };
+        let xml = airplay_info_plist(&identity);
+        let plist = plist::Value::from_reader_xml(xml.as_bytes()).unwrap();
+        assert_eq!(plist.as_dictionary().unwrap()["name"].as_string(), Some(identity.name.as_str()));
+    }
+
+    #[tokio::test]
+    async fn discovery_header_is_independent_of_read_boundaries() {
+        const HEADER: &[u8] = b"GET /info RTSP/1.0\r\nCSeq: 2\r\n\r\n";
+        // A 1-byte in-memory transport forces arbitrary network segmentation.
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let write = async { writer.write_all(HEADER).await.unwrap() };
+        let (_, header) = tokio::join!(write, read_discovery_header(&mut reader));
+        assert_eq!(header.as_deref(), Some(HEADER));
+    }
+
+    #[tokio::test]
+    async fn stopping_listener_joins_idle_clients() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let (ready, mut entered) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(serve_clients(listener, shutdown, 1, "test", move |mut stream| {
+            let ready = ready.clone();
+            async move {
+                ready.send(()).await.unwrap();
+                std::future::pending::<()>().await;
+                let _ = stream.shutdown().await;
+            }
+        }));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        entered.recv().await.unwrap();
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+}

@@ -4,7 +4,7 @@
 //! and broadcasts them over Server-Sent Events (SSE) to connected web browsers.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -39,6 +39,14 @@ impl InspectorHub {
     pub fn remove_client(&self, peer: &str) {
         if let Ok(mut clients) = self.connected_clients.lock() {
             clients.remove(peer);
+        }
+    }
+
+    // iOS may send multiple startup indications on one connection; input can
+    // also establish it before the explicit notifications arrive.
+    pub(crate) fn transition_session(&self, established: &AtomicBool, ready: bool) {
+        if established.swap(ready, Ordering::SeqCst) != ready {
+            if ready { self.session_started(); } else { self.session_stopped(); }
         }
     }
 
@@ -145,6 +153,18 @@ fn chrono_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_start_and_stop_do_not_steal_another_connections_status() {
+        let hub = InspectorHub::new();
+        let (a, b) = (AtomicBool::new(false), AtomicBool::new(false));
+        for session in [&a, &a, &b] { hub.transition_session(session, true); }
+        assert_eq!(hub.active_sessions.load(Ordering::SeqCst), 2);
+        for session in [&a, &a] { hub.transition_session(session, false); }
+        assert!(hub.get_client_info().2);
+        hub.transition_session(&b, false);
+        assert!(!hub.get_client_info().2);
+    }
 
     #[test]
     fn test_multi_client_lifecycle() {

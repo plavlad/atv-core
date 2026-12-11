@@ -130,8 +130,11 @@ pub trait AtvDelegate: Send + Sync + 'static {
     /// Lifecycle/state event with a human-readable detail string.
     fn on_event(&self, _kind: EventKind, _detail: &str) {}
 
-    /// Text received from the remote keyboard input flow.
+    /// Complete remote keyboard field snapshot. An empty snapshot clears the field.
     fn on_text_input(&self, _text: &str) {}
+
+    /// Insert text at the active selection; not a full replacement snapshot.
+    fn on_text_insertion(&self, _text: &str) {}
 
     /// Media playback command received from MediaRemote / Now Playing (e.g. "play", "pause", "toggle_play_pause", "next", "prev", "stop", "seek").
     fn on_media_command(&self, _command: &str, _param: i64) {}

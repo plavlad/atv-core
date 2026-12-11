@@ -67,76 +67,41 @@ fn hid_command_name(command: u64) -> String {
 }
 
 fn resolve_plist_uid<'a>(objects: &'a [plist::Value], value: &'a plist::Value) -> Option<&'a plist::Value> {
-        match value {
-            plist::Value::Uid(uid) => objects.get(uid.get() as usize),
-            _ => Some(value),
-        }
+    match value {
+        plist::Value::Uid(uid) => objects.get(usize::try_from(uid.get()).ok()?),
+        _ => Some(value),
     }
+}
 
-    fn extract_text_from_keyed_archive(data: &[u8]) -> Option<String> {
-        let root = plist::Value::from_reader(Cursor::new(data)).ok()?;
-        let dict = root.as_dictionary()?;
-        let objects = dict.get("$objects")?.as_array()?;
-        let top = dict.get("$top")?.as_dictionary()?;
-        let text_ops = resolve_plist_uid(objects, top.get("textOperations")?)?.as_dictionary()?;
-        let keyboard_output = resolve_plist_uid(objects, text_ops.get("keyboardOutput")?)?.as_dictionary()?;
-        let insertion = resolve_plist_uid(objects, keyboard_output.get("insertionText")?)?.as_string()?;
-        if insertion.is_empty() {
-            None
-        } else {
-            Some(insertion.to_string())
-        }
+fn extract_text_from_keyed_archive(data: &[u8]) -> Option<String> {
+    let root = plist::Value::from_reader(Cursor::new(data)).ok()?;
+    let dict = root.as_dictionary()?;
+    let objects = dict.get("$objects")?.as_array()?;
+    let top = dict.get("$top")?.as_dictionary()?;
+    let operations = resolve_plist_uid(objects, top.get("textOperations")?)?.as_dictionary()?;
+    let keyboard = resolve_plist_uid(objects, operations.get("keyboardOutput")?)?.as_dictionary()?;
+    let text = resolve_plist_uid(objects, keyboard.get("insertionText")?)?.as_string()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum KeyboardEdit {
+    Snapshot(String),
+    Insert(String),
+}
+
+// Only explicitly named text fields or the known keyboard archive are edits.
+// An empty snapshot clears the field. A space by itself is meaningful input.
+fn extract_text_input(content: &Value) -> Option<KeyboardEdit> {
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return Some(KeyboardEdit::Snapshot(text.to_owned()));
     }
-
-    fn collect_text_payloads(value: &Value, out: &mut Vec<String>) {
-        match value {
-            Value::Bytes(data) => {
-                if let Some(text) = extract_text_from_keyed_archive(data) {
-                    out.push(text);
-                }
-            }
-            Value::Dict(entries) => {
-                for (_, v) in entries {
-                    collect_text_payloads(v, out);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    collect_text_payloads(item, out);
-                }
-            }
-            Value::Str(text) => {
-                if !text.is_empty() {
-                    out.push(text.clone());
-                }
-            }
-            _ => {}
-        }
+    if let Some(text) = content.get("insertionText").and_then(Value::as_str) {
+        return (!text.is_empty()).then(|| KeyboardEdit::Insert(text.to_owned()));
     }
-
-    fn extract_text_input(content: &Value) -> Option<String> {
-        let mut texts = Vec::new();
-        if let Some(raw) = content.get("text").and_then(Value::as_str) {
-            if !raw.is_empty() {
-                texts.push(raw.to_string());
-            }
-        }
-
-        if let Some(raw) = content.get("insertionText").and_then(Value::as_str) {
-            if !raw.is_empty() {
-                texts.push(raw.to_string());
-            }
-        }
-
-        if let Some(ti_data) = content.get("_tiD").and_then(Value::as_bytes) {
-            if let Some(text) = extract_text_from_keyed_archive(ti_data) {
-                texts.push(text);
-            }
-        }
-
-        collect_text_payloads(content, &mut texts);
-        texts.into_iter().find(|s| !s.trim().is_empty())
-    }
+    let bytes = content.get("_tiD")?.as_bytes()?;
+    extract_text_from_keyed_archive(bytes).map(KeyboardEdit::Insert)
+}
 
 /// One Companion connection's state machine.
 pub struct CompanionSession {
@@ -662,6 +627,10 @@ impl CompanionSession {
         Ok(())
     }
 
+    fn update_established(&self, ready: bool) {
+        self.inspector.transition_session(&self.session_established, ready);
+    }
+
     async fn handle_control(&mut self, data: &Value) -> Result<()> {
         self.delegate
             .on_event(EventKind::ControlMessage, "");
@@ -678,9 +647,8 @@ impl CompanionSession {
 
         match identifier.as_deref() {
             Some("_sessionStart") => {
-                self.session_established.store(true, Ordering::SeqCst);
+                self.update_established(true);
                 *self.timeout_deadline.lock().await = None;
-                self.inspector.session_started();
                 let local_sid = content
                     .get("_sid")
                     .or_else(|| content.get("sid"))
@@ -705,9 +673,8 @@ impl CompanionSession {
                 );
             }
             Some("TVRCSessionStart") => {
-                self.session_established.store(true, Ordering::SeqCst);
+                self.update_established(true);
                 *self.timeout_deadline.lock().await = None;
-                self.inspector.session_started();
                 let version = content
                     .get("ProtocolVersionKey")
                     .and_then(Value::as_str)
@@ -731,8 +698,7 @@ impl CompanionSession {
                 self.inspector.emit("remote_ready", &format!("{{\"version\":\"{version}\"}}"));
             }
             Some("_sessionStop") => {
-                self.session_established.store(false, Ordering::SeqCst);
-                self.inspector.session_stopped();
+                self.update_established(false);
                 self.send_response(xid, None, 0).await?;
                 info!("<< _sessionStop: remote session closed");
                 self.delegate
@@ -740,24 +706,24 @@ impl CompanionSession {
                 self.inspector.emit("session_stopped", "{}");
             }
             Some("_hidC") => {
-                self.session_established.store(true, Ordering::SeqCst);
+                self.update_established(true);
                 *self.timeout_deadline.lock().await = None;
                 self.handle_hid_command(&content, xid).await?;
             }
             Some("_touchStart") => {
-                self.session_established.store(true, Ordering::SeqCst);
+                self.update_established(true);
                 *self.timeout_deadline.lock().await = None;
                 self.send_response(xid, Some(Value::dict(vec![Value::kv("_i", Value::Int(1))])), 0)
                     .await?;
             }
             Some("_hidT") => {
-                self.session_established.store(true, Ordering::SeqCst);
+                self.update_established(true);
                 *self.timeout_deadline.lock().await = None;
                 self.send_response(xid, None, 0).await?;
                 self.handle_touch(&content);
             }
             Some("_touchStop") | Some("_touchMove") | Some("_tiStop") => {
-                self.session_established.store(true, Ordering::SeqCst);
+                self.update_established(true);
                 *self.timeout_deadline.lock().await = None;
                 self.send_response(xid, None, 0).await?;
             }
@@ -831,8 +797,11 @@ impl CompanionSession {
                 .await?;
             }
             Some("_tiC") | Some("_rtiData") => {
-                if let Some(text) = extract_text_input(&content) {
-                    self.delegate.on_text_input(&text);
+                if let Some(edit) = extract_text_input(&content) {
+                    match edit {
+                        KeyboardEdit::Snapshot(text) => self.delegate.on_text_input(&text),
+                        KeyboardEdit::Insert(text) => self.delegate.on_text_insertion(&text),
+                    }
                     self.inspector.emit("text_input", "{}");
                 }
                 if xid.is_some() {
@@ -1160,8 +1129,39 @@ impl CompanionSession {
 
 impl Drop for CompanionSession {
     fn drop(&mut self) {
-        if self.session_established.load(Ordering::SeqCst) {
-            self.inspector.session_stopped();
-        }
+        self.update_established(false);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_clear_whitespace_and_insertion_from_metadata() {
+        let field = |key, value| Value::dict(vec![Value::kv(key, Value::str(value))]);
+        assert_eq!(extract_text_input(&field("text", "")), Some(KeyboardEdit::Snapshot(String::new())));
+        assert_eq!(extract_text_input(&field("text", " привет ")), Some(KeyboardEdit::Snapshot(" привет ".into())));
+        assert_eq!(extract_text_input(&field("insertionText", " ")), Some(KeyboardEdit::Insert(" ".into())));
+        assert_eq!(extract_text_input(&field("insertionText", "")), None);
+        assert_eq!(extract_text_input(&field("title", "Search")), None);
+    }
+
+    #[test]
+    fn known_archive_operation_is_insert_not_replacement() {
+        use plist::{Dictionary, Uid, Value as P};
+        let dict = |key: &str, value| P::Dictionary(Dictionary::from_iter([(key.to_owned(), value)]));
+        let uid = |n| P::Uid(Uid::new(n));
+        let root = P::Dictionary(Dictionary::from_iter([
+            ("$top".to_owned(), dict("textOperations", uid(1))),
+            ("$objects".to_owned(), P::Array(vec![
+                P::String("$null".into()), dict("keyboardOutput", uid(2)),
+                dict("insertionText", uid(3)), P::String("🌷".into()),
+            ])),
+        ]));
+        let mut bytes = Vec::new();
+        root.to_writer_binary(&mut bytes).unwrap();
+        let data = Value::dict(vec![Value::kv("_tiD", Value::Bytes(bytes))]);
+        assert_eq!(extract_text_input(&data), Some(KeyboardEdit::Insert("🌷".into())));
     }
 }

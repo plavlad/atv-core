@@ -106,6 +106,10 @@ impl AtvDelegate for JniDelegate {
         self.call_void_string("onTextInput", text);
     }
 
+    fn on_text_insertion(&self, text: &str) {
+        self.call_void_string("onTextInsertion", text);
+    }
+
     fn on_media_command(&self, command: &str, param: i64) {
         if let Ok(mut env) = self.jvm.attach_current_thread() {
             let cmd_str = match env.new_string(command) {
@@ -357,12 +361,20 @@ pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeUpdateMediaInf
     }
 }
 
+// The actual AirPlay port is ephemeral. Companion can also fall back if its
+// preferred port is occupied; zero means there is no running listener.
+fn running_port(port: fn(&AtvServer) -> u16) -> jint {
+    SERVER_STATE.lock().ok()
+        .and_then(|state| state.as_ref().and_then(|s| s.server.as_ref()).map(port))
+        .map_or(0, jint::from)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeGetAirplayPort(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    7000
+    running_port(AtvServer::airplay_port)
 }
 
 #[no_mangle]
@@ -370,7 +382,7 @@ pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeGetCompanionPo
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    49153
+    running_port(AtvServer::companion_port)
 }
 
 #[no_mangle]
@@ -385,7 +397,5 @@ pub extern "system" fn Java_com_corvofeng_fakeatv_AtvNative_nativeSetKeyboardFoc
     _env: JNIEnv,
     _class: JClass,
     _focused: jboolean,
-    _text: JString,
-    _title: JString,
 ) {
 }
