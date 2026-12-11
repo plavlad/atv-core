@@ -44,9 +44,12 @@ test -f "${ANDROID_NDK_HOME:-}/source.properties" || die "Set ANDROID_NDK_HOME t
 export ANDROID_NDK_HOME
 command -v cargo-ndk >/dev/null || die "Install cargo-ndk and both Rust Android targets"
 
-if [ "$BUILD_MODE" = release ]; then
-    APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
-    test -x "$APKSIGNER" || die "Missing apksigner"
+if [ "$BUILD_MODE" != debug ]; then
+    BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+    test -x "$BUILD_TOOLS" || die "Missing apksigner"
+    APKSIGNER="$BUILD_TOOLS"
+    ZIPALIGN="$(dirname "$BUILD_TOOLS")/zipalign"
+    test -x "$ZIPALIGN" || die "Missing zipalign"
 fi
 
 cd "$ROOT_DIR"
@@ -81,6 +84,14 @@ fi
 OUT="$ROOT_DIR/android-tv/app/build/outputs/apk/release"
 UNSIGNED_APK="$OUT/app-release-unsigned.apk"
 test -s "$UNSIGNED_APK" || die "Gradle did not produce the unsigned APK"
+
+unzip -tq "$UNSIGNED_APK"
+"$ZIPALIGN" -c -p 4 "$UNSIGNED_APK"
+for ABI in arm64-v8a armeabi-v7a; do
+    unzip -p "$UNSIGNED_APK" "lib/$ABI/libatv_android.so" > "$STAGE/check.so"
+    cmp -s "$STAGE/$ABI/libatv_android.so" "$STAGE/check.so" ||
+        die "APK native library does not match the freshly built $ABI output"
+done
 
 if [ "$BUILD_MODE" = release ]; then
     SIGNED_APK="$OUT/FakeAtv-release.apk"

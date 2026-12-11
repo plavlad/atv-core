@@ -409,8 +409,7 @@ def cmd_start(args):
         "--companion-port", str(companion_port),
         "--airplay-port", str(airplay_port),
     ]
-    if args.serial:
-        cmd.extend(["--serial", args.serial])
+    cmd.extend(["--serial", dev])
 
     with open(LOG_FILE, "a") as log_f:
         log_f.write(f"\n--- Bridge started at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
