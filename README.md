@@ -79,7 +79,7 @@ Then grant **System Settings → Privacy & Security → Accessibility → AppleT
 
 ### Windows
 
-Download and extract `AppleTVRemote-windows-x86_64.zip` (or run `AppleTVRemote-windows-x86_64.exe` directly). It runs silently in the background with a system tray icon (no terminal window needed). The web console (`http://127.0.0.1:8765`) opens automatically on first launch for switching trackpad mode and adjusting sensitivity. On first launch, **allow private-network access** in the Windows Firewall prompt so your iPhone can discover the device.
+Download and extract `AppleTVRemote-windows-x86_64.zip` (or run `AppleTVRemote-windows-x86_64.exe` directly). It runs silently in the background with a system tray icon (no terminal window needed). That upstream Windows download is separate from this reviewed source branch; do not assume the same diagnostic or pairing behavior. On first launch, **allow private-network access** in the Windows Firewall prompt so your iPhone can discover the device.
 
 > Supported: System tray icon with right-click menu (start/stop service, switch trackpad mode, launch at startup, view logs, quit), D-pad / select / back (Esc), mouse cursor & click, play/pause (double-click = next, triple-click = previous), volume / mute, power button turns the monitor off/on.
 
@@ -132,25 +132,9 @@ adb shell am start -n com.corvofeng.fakeatv/.MainActivity
 
 The legacy emulator bridge is not a substitute for the private Android release test. It assumes older discovery services/ports; this candidate has not been validated with that bridge. Test the final receiver on a personally controlled TV and iPhone instead.
 
-### macOS Web Inspector (port 8765)
+### macOS receiver status
 
-With the daemon or menu bar app running, open **`http://127.0.0.1:8765`**:
-
-![macOS Web Inspector](docs/images/en/mac_browser_inspector.png)
-
-- Live touch-vector canvas: finger coordinates, gesture phases (`Began`/`Moved`/`Ended`), velocity vectors, direction detection.
-- On-page virtual remote to trigger Mac/TV responses without holding the phone.
-- Ballistics presets: `0.5x Precise`, `1.0x Standard`, `1.5x Fast`, `2.2x Ultra-Wide`.
-- Connected-device metadata and live volume telemetry.
-
-### macOS host diagnostics (port 8766)
-
-Open **`http://127.0.0.1:8766`** to inspect process health, port bindings, and live protocol handshakes:
-
-![macOS host diagnostics](docs/images/en/mac_debug_web_page.png)
-
-- Session tracing: Companion client connections, SRP auth, MRP encrypted channel init.
-- Process telemetry: Core API (`8765`), Web debug (`8766`), MediaRemote (`49152`), background PID, log filter, restart controls.
+The menu-bar app manages only its own bundled receiver and reports whether that process is running. It does not expose a diagnostic web server or infer that an iPhone is paired. On first run after this desktop migration, re-pair once using the temporary code shown in the menu (or in the CLI terminal). The desktop receiver remembers the newly enrolled controller across restarts. See [macOS receiver notes](mac-app/README.md).
 
 ### Touchpad gestures & focus accumulation
 

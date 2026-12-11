@@ -128,25 +128,9 @@ adb shell am start -n com.corvofeng.fakeatv/.MainActivity
 
 旧版模拟器桥接依赖旧的服务和端口，尚未验证它与此 Android 候选版的兼容性。请优先在自己的 Android TV 和 iPhone 上测试。
 
-### macOS Web 控制面板（端口 8765）
+### macOS 接收端状态
 
-启动守护进程或菜单栏 App 后，浏览器访问 **`http://127.0.0.1:8765`**：
-
-![macOS Web Inspector](docs/images/zh/mac_browser_inspector.png)
-
-- 实时触摸矢量画布：手指坐标、手势阶段（`Began`/`Moved`/`Ended`）、速度矢量与方向判定。
-- 网页端虚拟遥控器，无需拿手机即可触发 Mac / 电视响应。
-- 动力学预设：`0.5x 精准`、`1.0x 标准`、`1.5x 快速`、`2.2x 极速大屏`。
-- 已连接设备信息与实时音量遥测。
-
-### macOS 宿主诊断（端口 8766）
-
-访问 **`http://127.0.0.1:8766`** 查看进程健康、端口绑定与实时协议握手：
-
-![macOS 宿主诊断](docs/images/zh/mac_debug_web_page.png)
-
-- 会话跟踪：Companion 客户端接入、SRP 认证、MRP 加密信道建立。
-- 进程遥测：核心 API（`8765`）、Web 调试（`8766`）、MediaRemote（`49152`）、后台 PID、日志过滤、重启控制。
+菜单栏应用仅管理其启动的接收端进程，并显示进程状态，不启动网页诊断服务。升级此桌面候选版后需用菜单栏（或命令行终端）显示的临时配对码重新配对一次。之后重启会保留已登记的遥控器。详见 [macOS 测试说明](mac-app/README.md)。
 
 ### 触摸板手势与焦点累加
 
