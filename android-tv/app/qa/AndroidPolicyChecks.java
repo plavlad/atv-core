@@ -45,6 +45,21 @@ public final class AndroidPolicyChecks {
         expect(MediaKeys.code("stop") == KeyEvent.KEYCODE_MEDIA_STOP);
         expect(MediaKeys.code("seek") == 0);
         expect(MediaKeys.code("unknown") == 0);
-        System.out.println("Passed " + checks + " text-edit and media routing cases.");
+        expect(!VendorEvents.matches(null, true, true));
+        expect(!VendorEvents.matches("an unrelated device", true, true));
+        expect(!VendorEvents.matches("fdd70030.pwm", false, true));
+        expect(!VendorEvents.matches("fdd70030.pwm", true, false));
+        expect(VendorEvents.matches("fdd70030.pwm", true, true));
+        for (boolean wide : new boolean[]{true, false}) {
+            int stride = wide ? 24 : 16;
+            byte[] data = VendorEvents.keyPress(28, wide);
+            expect(data.length == 4 * stride);
+            java.nio.ByteBuffer packet = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.nativeOrder());
+            expect(packet.getShort(stride-8) == 1 && packet.getShort(stride-6) == 28 && packet.getInt(stride-4) == 1);
+            expect(packet.getLong(2*stride-8) == 0);
+            expect(packet.getShort(3*stride-8) == 1 && packet.getShort(3*stride-6) == 28 && packet.getInt(3*stride-4) == 0);
+            expect(packet.getLong(4*stride-8) == 0);
+        }
+        System.out.println("Passed " + checks + " Android policy, text-edit and routing cases.");
     }
 }

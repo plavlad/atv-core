@@ -51,6 +51,6 @@
     <string name="notification_channel">遥控器接收端</string>
     <string name="notification_description">在电视遥控器接收端启用时显示。</string>
     <string name="notification_listening">正在监听：%1$s</string>
-    <string name="start_failed">无法启动接收端。请检查电视网络后重试。</string>
+    <string name="start_failed">无法启动接收端。请检查电视网络。如问题持续，请检查应用版本和配对存储。</string>
     <string name="menu_advanced">仅在硬件或 ADB 模式下可以重新映射菜单键。</string>
 </resources>

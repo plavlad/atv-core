@@ -7,5 +7,5 @@ jar="$sdk/platforms/android-34/android.jar"
 classes=$(mktemp -d)
 trap 'rm -rf "$classes"' EXIT
 pkg="$app/src/main/java/com/corvofeng/fakeatv"
-"${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -cp "$jar" -d "$classes" "$pkg/TextEdit.java" "$pkg/MediaKeys.java" "$app/qa/AndroidPolicyChecks.java"
+"${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -cp "$jar" -d "$classes" "$pkg/TextEdit.java" "$pkg/MediaKeys.java" "$pkg/VendorEvents.java" "$app/qa/AndroidPolicyChecks.java"
 "${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$classes" com.corvofeng.fakeatv.AndroidPolicyChecks

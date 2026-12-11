@@ -51,6 +51,6 @@
     <string name="notification_channel">Приёмник пульта</string>
     <string name="notification_description">Показывает, когда приёмник пульта на телевизоре активен.</string>
     <string name="notification_listening">Имя приёмника: %1$s</string>
-    <string name="start_failed">Не удалось запустить приёмник. Проверьте сеть телевизора и повторите попытку.</string>
+    <string name="start_failed">Не удалось запустить приёмник. Проверьте сеть телевизора. Если ошибка повторится, проверьте сборку и хранилище сопряжения.</string>
     <string name="menu_advanced">Переназначение меню доступно в аппаратном режиме или ADB.</string>
 </resources>

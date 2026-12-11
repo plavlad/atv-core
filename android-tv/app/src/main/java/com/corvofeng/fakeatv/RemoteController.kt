@@ -3,28 +3,16 @@ package com.corvofeng.fakeatv
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import android.system.Os
+import android.system.OsConstants
 
 /**
- * Direct hardware remote controller simulator (Tier 1).
- *
- * Writes Linux input_event structs directly to the TV box's remote receiver
- * device node (/dev/input/event0, driver: fdd70030.pwm / gpio-keys/remotectl).
- * Key layout follows /vendor/usr/keylayout/fdd70030_pwm.kl.
- *
- * Provides:
- *  - 0-latency physical remote simulation
- *  - Universal compatibility across all TV apps, Leanback launchers, and video players
- *  - Bypasses Android framework when hardware permissions allow
+ * Optional, explicitly selected vendor driver. event0 is not a stable device identity.
+ * Refuse unknown models, node types and key layouts instead of guessing at hardware inputs.
  */
 object RemoteController {
     private const val TAG = "RemoteController"
     private const val DEFAULT_EVENT_PATH = "/dev/input/event0"
-
-    private const val EV_SYN = 0
-    private const val EV_KEY = 1
-    private const val SYN_REPORT = 0
 
     // Key codes matching /vendor/usr/keylayout/fdd70030_pwm.kl
     const val KEY_ENTER = 28
@@ -71,7 +59,10 @@ object RemoteController {
     @Synchronized fun initDevice(): Boolean {
         try {
             val file = File(DEFAULT_EVENT_PATH)
-            if (file.exists() && file.canWrite()) {
+            val receiverName = File("/sys/class/input/event0/device/name").bufferedReader().use { it.readLine() }
+            val layoutExists = File("/vendor/usr/keylayout/fdd70030_pwm.kl").isFile
+            val isCharDevice = OsConstants.S_ISCHR(Os.lstat(DEFAULT_EVENT_PATH).st_mode)
+            if (VendorEvents.matches(receiverName, layoutExists, isCharDevice) && file.canWrite()) {
                 if (outputStream == null) {
                     outputStream = FileOutputStream(file)
                 }
@@ -117,16 +108,7 @@ object RemoteController {
             }
             try {
                 val stream = outputStream ?: return false
-                val buf = ByteBuffer.allocate(96).order(ByteOrder.LITTLE_ENDIAN)
-
-                // 1. Key DOWN
-                putEvent(buf, EV_KEY, keyCode, 1)
-                putEvent(buf, EV_SYN, SYN_REPORT, 0)
-                // 2. Key UP
-                putEvent(buf, EV_KEY, keyCode, 0)
-                putEvent(buf, EV_SYN, SYN_REPORT, 0)
-
-                stream.write(buf.array())
+                stream.write(VendorEvents.keyPress(keyCode, android.os.Process.is64Bit()))
                 stream.flush()
                 Log.d(TAG, "Hardware key written successfully: keyCode=$keyCode")
                 return true
@@ -140,17 +122,4 @@ object RemoteController {
         }
     }
 
-    private fun putEvent(buf: ByteBuffer, type: Int, code: Int, value: Int) {
-        // struct input_event on Linux 64-bit kernel:
-        // struct timeval { long tv_sec; long tv_usec; } = 16 bytes
-        // __u16 type = 2 bytes
-        // __u16 code = 2 bytes
-        // __s32 value = 4 bytes
-        // Total = 24 bytes
-        buf.putLong(0L) // tv_sec
-        buf.putLong(0L) // tv_usec
-        buf.putShort(type.toShort())
-        buf.putShort(code.toShort())
-        buf.putInt(value)
-    }
 }

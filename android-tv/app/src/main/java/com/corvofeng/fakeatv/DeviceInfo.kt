@@ -18,13 +18,17 @@ object DeviceInfo {
     @Synchronized fun identitySeed(context: Context): ByteArray {
         val file = java.io.File(context.noBackupFilesDir, "companion-identity")
         val store = android.util.AtomicFile(file)
-        if (!file.exists()) {
-            val seed = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
-            val out = store.startWrite()
-            try { out.write(seed); store.finishWrite(out) }
-            catch (e: Exception) { store.failWrite(out); throw e }
+        try {
+            // readFully lets AtomicFile finish recovery before deciding this is a new installation.
+            return store.readFully().also { require(it.size == 32) { "Invalid receiver identity" } }
+        } catch (missing: java.io.FileNotFoundException) {
+            if (file.exists() || java.io.File(context.noBackupFilesDir, "companion-owner").exists()) throw missing
         }
-        return store.readFully().also { require(it.size == 32) { "Invalid receiver identity" } }
+        val seed = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val out = store.startWrite()
+        try { out.write(seed); store.finishWrite(out) }
+        catch (e: Exception) { store.failWrite(out); throw e }
+        return store.readFully().also { require(it.contentEquals(seed)) { "Receiver identity could not be saved" } }
     }
 
     fun getPrefs(context: Context): SharedPreferences {
@@ -84,28 +88,18 @@ object DeviceInfo {
         return Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android TV"
     }
 
-    fun getDeviceId(context: Context): String {
+    @Synchronized fun getDeviceId(context: Context): String {
         val prefs = getPrefs(context)
         val cached = prefs.getString("device_id", null)
         if (!cached.isNullOrBlank()) {
             return cached
         }
 
-        // Try reading hardware MAC address
-        val mac = getHardwareMac()
-        val deviceId = if (mac != null) {
-            mac.uppercase()
-        } else {
-            // Fallback: derive 6-byte hex from android_id
-            val androidId = try {
-                Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-            } catch (_: Exception) {
-                null
-            } ?: UUID.randomUUID().toString().replace("-", "")
-
-            val clean = androidId.padEnd(12, '0').take(12).uppercase()
-            clean.chunked(2).joinToString(":")
-        }
+        // A public discovery address is not a pairing identity. Preserve previous installs'
+        // stable addresses above; new installs need neither the hardware MAC nor Android ID.
+        val bytes = ByteArray(6).also { java.security.SecureRandom().nextBytes(it) }
+        bytes[0] = ((bytes[0].toInt() and 0xFC) or 0x02).toByte() // local unicast
+        val deviceId = bytes.joinToString(":") { "%02X".format(java.util.Locale.ROOT, it.toInt() and 0xFF) }
 
         prefs.edit().putString("device_id", deviceId).apply()
         return deviceId
@@ -165,27 +159,4 @@ object DeviceInfo {
         return null
     }
 
-    private fun getHardwareMac(): String? {
-        return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
-            for (intf in interfaces) {
-                if (intf.isLoopback) continue
-                val name = intf.name.lowercase()
-                if (name.startsWith("wlan") || name.startsWith("eth")) {
-                    val addr = intf.hardwareAddress ?: continue
-                    if (addr.size == 6 && !isDummyMac(addr)) {
-                        return addr.joinToString(":") { "%02X".format(it) }
-                    }
-                }
-            }
-            null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun isDummyMac(bytes: ByteArray): Boolean {
-        return bytes.all { it == 0.toByte() } ||
-                (bytes[0] == 2.toByte() && bytes.drop(1).all { it == 0.toByte() })
-    }
 }

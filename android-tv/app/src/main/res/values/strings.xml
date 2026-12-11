@@ -51,6 +51,6 @@
     <string name="notification_channel">Remote receiver</string>
     <string name="notification_description">Shows when the TV remote receiver is active.</string>
     <string name="notification_listening">Listening as %1$s</string>
-    <string name="start_failed">Receiver could not start. Check the TV network and try again.</string>
+    <string name="start_failed">Receiver could not start. Check the TV network and try again. If it persists, check the installed build and pairing storage.</string>
     <string name="menu_advanced">Menu remapping needs an explicitly selected advanced driver.</string>
 </resources>
