@@ -750,8 +750,65 @@ async fn ui_loop(
     }).await;
 }
 
+// A browser may reach a loopback listener even when its own page is remote.
+// Only serve our actual local authority; do not make the control API a CORS API.
+async fn read_ui_request(reader: &mut (impl AsyncRead + Unpin), port: u16)
+    -> Option<(String, String, serde_json::Value)>
+{
+    let mut buffer = vec![0; 8192];
+    let mut read = 0;
+    let (header_len, method, path, body_len) = loop {
+        if read >= 4096 { return None; }
+        let count = reader.read(&mut buffer[read..4096]).await.ok()?;
+        if count == 0 { return None; }
+        read += count;
+        let mut slots = [httparse::EMPTY_HEADER; 32];
+        let mut request = httparse::Request::new(&mut slots);
+        let httparse::Status::Complete(end) = request.parse(&buffer[..read]).ok()? else { continue; };
+        let mut host = None;
+        let mut origin = None;
+        let mut length = None;
+        let mut json = false;
+        for header in request.headers.iter() {
+            let value = std::str::from_utf8(header.value).ok()?.trim();
+            if header.name.eq_ignore_ascii_case("host") {
+                if host.replace(value).is_some() { return None; }
+            } else if header.name.eq_ignore_ascii_case("origin") {
+                if origin.replace(value).is_some() { return None; }
+            } else if header.name.eq_ignore_ascii_case("content-length") {
+                if length.replace(value.parse::<usize>().ok()?).is_some() { return None; }
+            } else if header.name.eq_ignore_ascii_case("content-type") {
+                json = value.split(';').next()?.trim().eq_ignore_ascii_case("application/json");
+            } else if header.name.eq_ignore_ascii_case("transfer-encoding")
+                || (header.name.eq_ignore_ascii_case("sec-fetch-site")
+                    && !matches!(value, "same-origin" | "none")) {
+                return None;
+            }
+        }
+        let host = host?;
+        let local = ["127.0.0.1", "localhost"].iter().any(|name| {
+            host.eq_ignore_ascii_case(&format!("{name}:{port}")) || (port == 80 && host.eq_ignore_ascii_case(name))
+        });
+        if !local || origin.is_some_and(|o| !o.eq_ignore_ascii_case(&format!("http://{host}"))) {
+            return None;
+        }
+        let method = request.method?;
+        if method == "POST" && !json { return None; }
+        let length = length.unwrap_or(0);
+        if length > 4096 { return None; }
+        break (end, method.to_owned(), request.path?.to_owned(), length);
+    };
+    let end = header_len + body_len;
+    if read < end { reader.read_exact(&mut buffer[read..end]).await.ok()?; }
+    let body = if body_len == 0 { serde_json::Value::Null }
+        else { serde_json::from_slice(&buffer[header_len..end]).ok()? };
+    Some((method, path, body))
+}
+
 fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    // Callers embed the already-escaped contents between JSON quotes.
+    let quoted = serde_json::Value::String(s.to_owned()).to_string();
+    quoted[1..quoted.len() - 1].to_owned()
 }
 
 async fn handle_ui_client(
@@ -765,27 +822,25 @@ async fn handle_ui_client(
 ) {
     use tokio::io::AsyncWriteExt;
 
-    let mut buf = vec![0u8; 4096];
-    let n = match stream.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let Ok(addr) = stream.local_addr() else { return; };
+    let (method, raw_path, body) = match tokio::time::timeout(
+        Duration::from_secs(5), read_ui_request(&mut stream, addr.port())
+    ).await {
+        Ok(Some(request)) => request,
+        _ => {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            return;
+        }
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return;
-    }
-    let method = parts[0];
-    let raw_path = parts[1];
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
-
-    match (method, path) {
+    let path = raw_path.split('?').next().unwrap_or(&raw_path);
+    match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
             let body = DASHBOARD_HTML.as_bytes();
             let header = format!(
                 "HTTP/1.1 200 OK\r\n\
                  Content-Type: text/html; charset=utf-8\r\n\
+                 Content-Security-Policy: frame-ancestors 'none'\r\n\
+                 X-Frame-Options: DENY\r\n\
                  Content-Length: {}\r\n\
                  Connection: close\r\n\
                  \r\n",
@@ -795,16 +850,11 @@ async fn handle_ui_client(
             let _ = stream.write_all(body).await;
             let _ = stream.flush().await;
         }
-        ("GET", "/debug") | ("GET", "/debug/") | ("GET", "/logs") => {
-            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:8766/\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes()).await;
-        }
         ("GET", "/events") => {
             let header = "HTTP/1.1 200 OK\r\n\
                           Content-Type: text/event-stream\r\n\
                           Cache-Control: no-cache\r\n\
                           Connection: keep-alive\r\n\
-                          Access-Control-Allow-Origin: *\r\n\
                           \r\n";
             if stream.write_all(header.as_bytes()).await.is_err() {
                 return;
@@ -852,9 +902,8 @@ async fn handle_ui_client(
             }
         }
         ("POST", "/api/action") => {
-            if let Some(pos) = req.find("\r\n\r\n") {
-                let body = &req[pos + 4..];
-                if let Some(button) = extract_button_from_json(body) {
+            if !body.is_null() {
+                if let Some(button) = body.get("button").and_then(serde_json::Value::as_str) {
                     if button == "toggle_mode" {
                         let cur_mode = TrackpadMode::from_u8(trackpad_mode.load(Ordering::SeqCst));
                         let new_mode = cur_mode.next();
@@ -867,16 +916,16 @@ async fn handle_ui_client(
                         );
                         crate::settings::UserSettings::update_trackpad_mode(new_mode.as_str());
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"mode\":\"{}\",\"mouse_mode\":{}}}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"mode\":\"{}\",\"mouse_mode\":{}}}",
                             new_mode.as_str(),
                             new_mode.is_mouse()
                         );
                         let _ = stream.write_all(resp.as_bytes()).await;
                         return;
                     }
-                    delegate.on_button(&button);
-                    inspector.emit("button", &format!("{{\"name\":\"{button}\"}}"));
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                    delegate.on_button(button);
+                    inspector.emit("button", &serde_json::json!({"name":button}).to_string());
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
                     let _ = stream.write_all(resp.as_bytes()).await;
                     return;
                 }
@@ -885,17 +934,13 @@ async fn handle_ui_client(
             let _ = stream.write_all(resp.as_bytes()).await;
         }
         ("POST", "/api/mode") => {
-            if let Some(pos) = req.find("\r\n\r\n") {
-                let body = &req[pos + 4..];
-                let cur_mode = TrackpadMode::from_u8(trackpad_mode.load(Ordering::SeqCst));
-                let new_mode = if body.contains("\"idle\"") || body.contains("\"preview\"") {
-                    TrackpadMode::Idle
-                } else if body.contains("\"mouse\"") || body.contains("true") {
-                    TrackpadMode::Mouse
-                } else if body.contains("\"direction\"") || body.contains("false") {
-                    TrackpadMode::Direction
-                } else {
-                    cur_mode.next()
+            if !body.is_null() {
+                let mode = body.get("mode").unwrap_or(&body).as_str().and_then(TrackpadMode::from_str_opt)
+                    .or_else(|| body.get("mouse_mode").unwrap_or(&body).as_bool()
+                        .map(|mouse| if mouse { TrackpadMode::Mouse } else { TrackpadMode::Direction }));
+                let Some(new_mode) = mode else {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+                    return;
                 };
                 trackpad_mode.store(new_mode as u8, Ordering::SeqCst);
                 mouse_mode.store(new_mode.is_mouse(), Ordering::SeqCst);
@@ -906,7 +951,7 @@ async fn handle_ui_client(
                 );
                 crate::settings::UserSettings::update_trackpad_mode(new_mode.as_str());
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"mode\":\"{}\",\"mouse_mode\":{}}}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"mode\":\"{}\",\"mouse_mode\":{}}}",
                     new_mode.as_str(),
                     new_mode.is_mouse()
                 );
@@ -928,7 +973,7 @@ async fn handle_ui_client(
             );
             crate::settings::UserSettings::update_trackpad_mode(new_mode.as_str());
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"mode\":\"{}\",\"mouse_mode\":{}}}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"mode\":\"{}\",\"mouse_mode\":{}}}",
                 new_mode.as_str(),
                 new_mode.is_mouse()
             );
@@ -936,20 +981,19 @@ async fn handle_ui_client(
             return;
         }
         ("POST", "/api/touchpad_settings") | ("POST", "/api/mouse_settings") | ("POST", "/api/speed") => {
-            if let Some(pos) = req.find("\r\n\r\n") {
-                let body = &req[pos + 4..];
+            if !body.is_null() {
                 let (cur_speed, cur_accel, cur_verbose) = delegate.get_touchpad_settings();
-                let new_speed = extract_float_from_json(body, "speed")
+                let new_speed = body.get("speed").and_then(serde_json::Value::as_f64)
                     .unwrap_or(cur_speed)
                     .clamp(0.1, 10.0);
-                let new_accel = extract_bool_from_json(body, "accel").unwrap_or(cur_accel);
-                let new_verbose = extract_bool_from_json(body, "verbose_events")
-                    .or_else(|| extract_bool_from_json(body, "verbose"))
+                let new_accel = body.get("accel").and_then(serde_json::Value::as_bool).unwrap_or(cur_accel);
+                let new_verbose = body.get("verbose_events").and_then(serde_json::Value::as_bool)
+                    .or_else(|| body.get("verbose").and_then(serde_json::Value::as_bool))
                     .unwrap_or(cur_verbose);
 
                 let mut cur_mode = TrackpadMode::from_u8(trackpad_mode.load(Ordering::SeqCst));
-                if let Some(m_str) = extract_string_from_json(body, "mode")
-                    .or_else(|| extract_string_from_json(body, "trackpad_mode"))
+                if let Some(m_str) = body.get("mode").and_then(serde_json::Value::as_str)
+                    .or_else(|| body.get("trackpad_mode").and_then(serde_json::Value::as_str))
                 {
                     if let Some(m) = TrackpadMode::from_str_opt(&m_str) {
                         cur_mode = m;
@@ -961,7 +1005,7 @@ async fn handle_ui_client(
                             &format!("{{\"mode\":\"{}\",\"mouse_mode\":{}}}", m.as_str(), m.is_mouse()),
                         );
                     }
-                } else if let Some(new_mouse) = extract_bool_from_json(body, "mouse_mode") {
+                } else if let Some(new_mouse) = body.get("mouse_mode").and_then(serde_json::Value::as_bool) {
                     let m = if new_mouse { TrackpadMode::Mouse } else { TrackpadMode::Direction };
                     cur_mode = m;
                     trackpad_mode.store(m as u8, Ordering::SeqCst);
@@ -990,7 +1034,7 @@ async fn handle_ui_client(
                     ),
                 );
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"mode\":\"{}\",\"mouse_mode\":{},\"speed\":{:.2},\"accel\":{},\"verbose_events\":{}}}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"mode\":\"{}\",\"mouse_mode\":{},\"speed\":{:.2},\"accel\":{},\"verbose_events\":{}}}",
                     cur_mode.as_str(), cur_mode.is_mouse(), new_speed, new_accel, new_verbose
                 );
                 let _ = stream.write_all(resp.as_bytes()).await;
@@ -1017,8 +1061,8 @@ async fn handle_ui_client(
                 None => "null".to_string(),
             };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"server_online\":true,\"mode\":\"{}\",\"mouse_mode\":{},\"device_name\":\"{}\",\"mouse_speed\":{:.2},\"mouse_accel\":{},\"verbose_events\":{},\"screen_size\":{},\"client_connected\":{},\"client_peer\":{},\"session_ready\":{},\"audio\":{}}}",
-                cur_mode.as_str(), is_mouse, device_name, speed, accel, verbose_events, screen_json, client_conn, peer_json, session_ready, audio_json
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"server_online\":true,\"mode\":\"{}\",\"mouse_mode\":{},\"device_name\":\"{}\",\"mouse_speed\":{:.2},\"mouse_accel\":{},\"verbose_events\":{},\"screen_size\":{},\"client_connected\":{},\"client_peer\":{},\"session_ready\":{},\"audio\":{}}}",
+                cur_mode.as_str(), is_mouse, escape_json(&device_name), speed, accel, verbose_events, screen_json, client_conn, peer_json, session_ready, audio_json
             );
             let _ = stream.write_all(resp.as_bytes()).await;
             return;
@@ -1032,12 +1076,12 @@ async fn handle_ui_client(
                 let app_name = escape_json(&m.app_name);
                 let app_id = escape_json(&m.app_bundle_id);
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"has_media\":true,\"media\":{{\"title\":\"{}\",\"artist\":\"{}\",\"album\":\"{}\",\"app_name\":\"{}\",\"app_bundle_id\":\"{}\",\"duration\":{:.3},\"elapsed\":{:.3},\"rate\":{:.2},\"is_playing\":{},\"has_artwork\":{}}}}}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"status\":\"ok\",\"has_media\":true,\"media\":{{\"title\":\"{}\",\"artist\":\"{}\",\"album\":\"{}\",\"app_name\":\"{}\",\"app_bundle_id\":\"{}\",\"duration\":{:.3},\"elapsed\":{:.3},\"rate\":{:.2},\"is_playing\":{},\"has_artwork\":{}}}}}",
                     title, artist, album, app_name, app_id, m.duration, m.elapsed, m.rate, m.is_playing, has_art
                 );
                 let _ = stream.write_all(resp.as_bytes()).await;
             } else {
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"has_media\":false,\"media\":null}";
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"has_media\":false,\"media\":null}";
                 let _ = stream.write_all(resp.as_bytes()).await;
             }
             return;
@@ -1046,7 +1090,7 @@ async fn handle_ui_client(
             if let Some(m) = media_hub.get().await {
                 if let Some(art) = m.artwork {
                     let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         art.len()
                     );
                     let _ = stream.write_all(header.as_bytes()).await;
@@ -1059,11 +1103,10 @@ async fn handle_ui_client(
             return;
         }
         ("POST", "/nowplaying/command") => {
-            if let Some(pos) = req.find("\r\n\r\n") {
-                let body = &req[pos + 4..];
-                if let Some(cmd) = extract_string_from_json(body, "command") {
-                    delegate.on_media_command(&cmd, 0);
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+            if !body.is_null() {
+                if let Some(cmd) = body.get("command").and_then(serde_json::Value::as_str) {
+                    delegate.on_media_command(cmd, 0);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
                     let _ = stream.write_all(resp.as_bytes()).await;
                     return;
                 }
@@ -1080,62 +1123,6 @@ async fn handle_ui_client(
             let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(resp.as_bytes()).await;
         }
-    }
-}
-
-fn extract_string_from_json(json: &str, key: &str) -> Option<String> {
-    let quoted = format!("\"{key}\"");
-    let idx = json.find(&quoted)?;
-    let rest = &json[idx + quoted.len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let rest = &rest[1..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn extract_button_from_json(json: &str) -> Option<String> {
-    let key = "\"button\"";
-    let idx = json.find(key)?;
-    let rest = &json[idx + key.len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let rest = &rest[1..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn extract_float_from_json(json: &str, key: &str) -> Option<f64> {
-    let quoted = format!("\"{key}\"");
-    let idx = json.find(&quoted)?;
-    let rest = &json[idx + quoted.len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    let num_str: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == '+')
-        .collect();
-    num_str.parse().ok()
-}
-
-fn extract_bool_from_json(json: &str, key: &str) -> Option<bool> {
-    let quoted = format!("\"{key}\"");
-    let idx = json.find(&quoted)?;
-    let rest = &json[idx + quoted.len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
     }
 }
 
@@ -1299,6 +1286,24 @@ fn peer_string(stream: &TcpStream) -> String {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn local_dashboard_reads_fragmented_json_as_one_request() {
+        let data = br#"{"button":"play_pause"}"#;
+        let mut packet = format!("POST /api/action HTTP/1.1\r\nHost: localhost:8765\r\nOrigin: http://localhost:8765\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n", data.len()).into_bytes();
+        packet.extend(data);
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let (_, request) = tokio::join!(writer.write_all(&packet), read_ui_request(&mut reader, 8765));
+        let (method, path, body) = request.unwrap();
+        assert_eq!((method.as_str(), path.as_str()), ("POST", "/api/action"));
+        assert_eq!(body["button"], "play_pause");
+    }
+
+    #[tokio::test]
+    async fn retained_bookmark_for_a_different_port_is_not_this_dashboard() {
+        let mut bytes = &b"GET / HTTP/1.1\r\nHost: localhost:8765\r\n\r\n"[..];
+        assert!(read_ui_request(&mut bytes, 8766).await.is_none());
+    }
 
     #[test]
     fn airplay_plist_roundtrips_a_display_name() {

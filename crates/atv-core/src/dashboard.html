@@ -582,10 +582,6 @@
           <span id="refreshIcon" class="refresh-icon">🔄</span>
           <span id="refreshBtnText">刷新状态</span>
         </button>
-        <a href="http://127.0.0.1:8766/" class="refresh-btn" style="text-decoration: none;" title="打开 Swift 托管的系统运行日志与诊断面板 (8766)">
-          <span>🛠️</span>
-          <span>系统日志 (Swift Web)</span>
-        </a>
       </div>
     </header>
 
@@ -907,7 +903,14 @@
       $('actionMeta').innerHTML = `<span class="action-state">PRESSED</span>`;
 
       const li = document.createElement('li');
-      li.innerHTML = `<span class="time">${packet.timestamp}</span><strong>${name}</strong><code>EVENT</code>`;
+      const clock = document.createElement('span');
+      clock.className = 'time';
+      clock.textContent = packet.timestamp;
+      const label = document.createElement('strong');
+      label.textContent = name;
+      const kind = document.createElement('code');
+      kind.textContent = 'EVENT';
+      li.append(clock, label, kind);
       $('history').prepend(li);
       while ($('history').children.length > 25) $('history').lastChild.remove();
     }
