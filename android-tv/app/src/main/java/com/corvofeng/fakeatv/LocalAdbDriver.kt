@@ -21,20 +21,33 @@ object LocalAdbDriver {
 
     val isConnected = AtomicBoolean(false)
 
+    @Volatile private var enabled = false
+    private val pending = AtomicBoolean(false)
+    @Volatile private var nextTry = 0L
+
     fun init(context: Context) {
         appContext = context.applicationContext
-        initAsync()
+        enabled = true
+        scheduleConnection()
     }
 
-    fun initAsync(callback: ((Boolean) -> Unit)? = null) {
+    fun stop() {
+        enabled = false
+        executor.execute { if (!enabled) closeInternal() }
+    }
+
+    private fun scheduleConnection() {
+        if (!enabled || android.os.SystemClock.elapsedRealtime() < nextTry || !pending.compareAndSet(false, true)) return
         executor.execute {
-            val ok = connectInternal()
-            callback?.invoke(ok)
+            try {
+                if (enabled && !connectInternal()) nextTry = android.os.SystemClock.elapsedRealtime() + 5_000
+                if (!enabled) closeInternal()
+            } finally { pending.set(false) }
         }
     }
 
     @Synchronized
-    fun connectInternal(): Boolean {
+    private fun connectInternal(): Boolean {
         if (isConnected.get() && shellStream != null) {
             return true
         }
@@ -57,8 +70,8 @@ object LocalAdbDriver {
                 Dadb.create(ADB_HOST, ADB_PORT)
             }
 
-            val stream = d.openShell()
             dadbInstance = d
+            val stream = d.openShell()
             shellStream = stream
             isConnected.set(true)
             Log.i(TAG, "Successfully connected to local ADB daemon!")
@@ -71,7 +84,7 @@ object LocalAdbDriver {
     }
 
     @Synchronized
-    fun closeInternal() {
+    private fun closeInternal() {
         try { shellStream?.close() } catch (_: Exception) {}
         try { dadbInstance?.close() } catch (_: Exception) {}
         shellStream = null
@@ -102,28 +115,22 @@ object LocalAdbDriver {
             KEY_MAP[buttonName.lowercase()] ?: return false
         }
 
+        if (!enabled) return false
         if (!isConnected.get()) {
-            if (!connectInternal()) {
-                return false
-            }
+            scheduleConnection()
+            return false
         }
-
         return synchronized(this) {
+            if (!enabled) return false
+            val stream = shellStream ?: return false
             try {
-                val stream = shellStream ?: return false
-                val cmd = "input keyevent $keycode\n"
-                stream.write(cmd)
-                Log.d(TAG, "ADB sent keyevent: $keycode")
+                stream.write("input keyevent $keycode\n")
                 true
             } catch (e: Exception) {
-                Log.w(TAG, "Error writing to ADB shell stream: ${e.message}, will retry reconnection")
+                // A failed write may have been partly delivered. Reconnect for the next key;
+                // do not replay this one (notably a toggle or power button).
                 closeInternal()
-                if (connectInternal()) {
-                    try {
-                        shellStream?.write("input keyevent $keycode\n")
-                        return true
-                    } catch (_: Exception) {}
-                }
+                scheduleConnection()
                 false
             }
         }

@@ -5,11 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.text.format.Formatter
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
@@ -31,6 +28,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnMenuBinding: Button
     private lateinit var btnInjectionMode: Button
 
+    private val infoWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var infoPending = false
+    private var nextInfo = 0L
+    private var networkInfo = ""
+    private var deviceName = ""
+    private var deviceId = ""
+
     private val refresh = object : Runnable {
         override fun run() { updateUi(); tvPin.postDelayed(this, 1000) }
     }
@@ -40,8 +44,8 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val type = intent?.getStringExtra(AtvService.EXTRA_EVENT_TYPE) ?: return
             val detail = intent.getStringExtra(AtvService.EXTRA_EVENT_DETAIL) ?: ""
-            appendLog("[$type] $detail")
-            updateUi()
+            appendLog(if (type == "ServerStatus" && detail == "failed") getString(R.string.start_failed) else "[$type] $detail")
+            if (type == "ServerStatus") updateUi()
         }
     }
 
@@ -50,6 +54,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         KeyDispatcher.init(this)
+        deviceName = DeviceInfo.getDeviceName(this)
+        deviceId = DeviceInfo.getDeviceId(this)
+        networkInfo = getString(R.string.loading)
 
         tvStatus = findViewById(R.id.tvStatus)
         tvIp = findViewById(R.id.tvIp)
@@ -81,30 +88,26 @@ class MainActivity : AppCompatActivity() {
             } else {
                 startAtvService()
             }
-            btnToggle.postDelayed({ updateUi() }, 500)
         }
 
         // Tap the status while stopped to forget the previously enrolled owner.
         tvPin.setOnClickListener {
-            if (!AtvService.isRunning && AtvService.displayCode == null &&
+            if (!AtvService.isRunning && !AtvService.isShuttingDown && AtvService.displayCode == null &&
                 java.io.File(noBackupFilesDir, "companion-owner").exists()) {
-                AlertDialog.Builder(this).setTitle("Забыть сопряжённый пульт?")
-                    .setMessage("Для нового подключения потребуется код с экрана ТВ.")
-                    .setNegativeButton("Отмена", null)
-                    .setPositiveButton("Забыть") { _, _ ->
-                        val deleted = java.io.File(noBackupFilesDir, "companion-owner").delete()
-                        Toast.makeText(this, if (deleted) "Пульт удалён" else "Не удалось удалить сопряжение", Toast.LENGTH_SHORT).show()
+                AlertDialog.Builder(this).setTitle(R.string.forget_title)
+                    .setMessage(R.string.forget_text)
+                    .setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.forget) { _, _ ->
+                        val deleted = !AtvService.isShuttingDown && AtvService.displayCode == null &&
+                            java.io.File(noBackupFilesDir, "companion-owner").delete()
+                        Toast.makeText(this, if (deleted) R.string.forgotten else R.string.forget_failed, Toast.LENGTH_SHORT).show()
                         updateUi()
                     }.show()
             }
         }
         btnAccessibility.setOnClickListener {
-            if (RemoteController.isHardwareAvailable) {
-                Toast.makeText(this, "Hardware remote driver (/dev/input/event0) is active!\nNo accessibility service needed.", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
             if (AtvAccessibilityService.isServiceRunning) {
-                Toast.makeText(this, "Accessibility Service is already enabled", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, R.string.access_active, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             try {
@@ -112,9 +115,9 @@ class MainActivity : AppCompatActivity() {
                 startActivity(intent)
             } catch (e: ActivityNotFoundException) {
                 AlertDialog.Builder(this)
-                    .setTitle("Специальные возможности")
-                    .setMessage("Откройте настройки телевизора и найдите службу Fake Apple TV в разделе специальных возможностей. Не меняйте другие разрешения и не включайте сетевую отладку.")
-                    .setPositiveButton("OK", null)
+                    .setTitle(R.string.access_settings)
+                    .setMessage(R.string.access_manual)
+                    .setPositiveButton(android.R.string.ok, null)
                     .show()
             }
         }
@@ -143,118 +146,90 @@ class MainActivity : AppCompatActivity() {
             action = AtvService.ACTION_START
             putExtra(AtvService.EXTRA_NAME, deviceName)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
+        try { startForegroundService(intent) } catch (_: IllegalStateException) {
+            Toast.makeText(this, R.string.start_failed, Toast.LENGTH_LONG).show()
         }
     }
 
     private fun updateUi() {
         val running = AtvService.isRunning
         val starting = !running && AtvService.displayCode != null
-        val deviceName = DeviceInfo.getDeviceName(this)
-        val deviceId = DeviceInfo.getDeviceId(this)
-        tvStatus.text = when { running -> "$deviceName: работает"; starting -> "$deviceName: запускается…"; else -> "$deviceName: остановлен" }
-        tvStatus.setTextColor(if (running) 0xFF4CAF50.toInt() else 0xFFF44336.toInt())
-        btnToggle.text = when { running -> "Остановить"; starting -> "Отменить запуск"; else -> "Запустить" }
+        if (!infoPending && android.os.SystemClock.elapsedRealtime() >= nextInfo) {
+            infoPending = true
+            nextInfo = android.os.SystemClock.elapsedRealtime() + 5_000
+            infoWorker.execute {
+                val result = DeviceInfo.getLocalIpAddress(applicationContext)
+                runOnUiThread {
+                    infoPending = false
+                    if (!isDestroyed) {
+                        networkInfo = result ?: getString(R.string.unknown)
+                        tvIp.text = getString(R.string.network_id, networkInfo, deviceId)
+                    }
+                }
+            }
+        }
+        tvStatus.text = getString(when { running -> R.string.status_on; starting -> R.string.status_starting; else -> R.string.status_off }, deviceName)
+        tvStatus.setTextColor(if (running) 0xFF4CAF50.toInt() else 0xFFFF9800.toInt())
+        btnToggle.setText(when { running -> R.string.stop; starting -> R.string.cancel_start; else -> R.string.start })
 
-        tvIp.text = "IP: ${getWifiIpAddress()}   ID: $deviceId"
+        tvIp.text = getString(R.string.network_id, networkInfo, deviceId)
+        val ownerSaved = java.io.File(noBackupFilesDir, "companion-owner").exists()
+        tvPin.isFocusable = !running && !starting && !AtvService.isShuttingDown && ownerSaved
         tvPin.text = when {
-            starting -> "Ожидание сети…"
-            !running && java.io.File(noBackupFilesDir, "companion-owner").exists() -> "Пульт сохранён. Нажмите здесь, чтобы забыть его."
-            !running -> "Для сопряжения запустите приёмник кнопкой ниже."
-            java.io.File(noBackupFilesDir, "companion-owner").exists() -> "Сопряжённый пульт сохранён"
-            android.os.SystemClock.elapsedRealtime() >= AtvService.showCodeUntil -> "Срок кода истёк. Для нового кода перезапустите приёмник."
-            else -> "Код сопряжения: ${AtvService.displayCode ?: "…"}"
+            starting -> getString(R.string.network_wait)
+            !running -> getString(if (ownerSaved && !AtvService.isShuttingDown) R.string.saved_forget else R.string.pair_stopped)
+            ownerSaved -> getString(R.string.saved)
+            android.os.SystemClock.elapsedRealtime() >= AtvService.showCodeUntil -> getString(R.string.expired)
+            else -> getString(R.string.code, AtvService.displayCode?.toString() ?: "…")
         }
 
-        val currentBinding = DeviceInfo.getMenuButtonBinding(this)
-        tvMenuBinding.text = "Menu 键映射: ${getMenuBindingDisplayName(currentBinding)}"
-
-        // Injection mode display
-        val mode = KeyDispatcher.currentMode
-        tvInjectionMode.text = "按键注入模式: ${mode.displayName}"
-
-        val hwOk = RemoteController.isHardwareAvailable
-        val adbOk = LocalAdbDriver.isConnected.get()
-        val accessOk = AtvAccessibilityService.isServiceRunning
-
-        val hwStr = if (hwOk) "硬件[●可用]" else "硬件[○无]"
-        val adbStr = if (adbOk) "ADB[●已连]" else "ADB[○断开]"
-        val a11yStr = if (accessOk) "无障碍[●就绪]" else "无障碍[○关闭]"
-        val lastUsed = KeyDispatcher.lastUsedEngine
-
-        tvDriverStatus.text = "通道: $hwStr | $adbStr | $a11yStr\n当前生效: $lastUsed"
-        tvAccessibility.text = "无障碍状态: " + if (accessOk) "已开启 (可兜底)" else "未开启 (普通电视推荐开启)"
-        tvAccessibility.setTextColor(if (accessOk) 0xFF4CAF50.toInt() else 0xFFFF9800.toInt())
+        val binding = DeviceInfo.getMenuButtonBinding(this)
+        btnMenuBinding.isEnabled = KeyDispatcher.supportsMenuBinding
+        tvMenuBinding.text = if (KeyDispatcher.supportsMenuBinding)
+            getString(R.string.menu_setting, getString(buttons.firstOrNull { it.first == binding }?.second ?: R.string.menu_none))
+            else getString(R.string.menu_advanced)
+        tvInjectionMode.text = getString(R.string.mode_setting, getString(KeyDispatcher.currentMode.label))
+        val access = AtvAccessibilityService.isServiceRunning
+        fun state(on: Boolean) = getString(if (on) R.string.ready else R.string.inactive)
+        val last = when (val item = KeyDispatcher.lastUsedEngine) {
+            "" -> getString(R.string.no_commands)
+            "unavailable" -> getString(R.string.not_sent)
+            else -> item
+        }
+        tvDriverStatus.text = getString(R.string.driver_status, state(RemoteController.isHardwareAvailable), state(LocalAdbDriver.isConnected.get()), state(access), last)
+        tvAccessibility.setText(R.string.access_note)
+        tvAccessibility.setTextColor(if (access) 0xFF4CAF50.toInt() else 0xFFFF9800.toInt())
     }
 
     private fun showInjectionModeDialog() {
         val modes = InjectionMode.values()
-        val options = modes.map { it.displayName }.toTypedArray()
-        val current = KeyDispatcher.currentMode
-        val currentIndex = modes.indexOf(current).let { if (it >= 0) it else 0 }
-
-        AlertDialog.Builder(this)
-            .setTitle("选择按键注入模式 (优先策略)")
-            .setSingleChoiceItems(options, currentIndex) { dialog, which ->
-                val selected = modes[which]
-                KeyDispatcher.setMode(this, selected)
-                appendLog("[Config] 按键注入模式: ${selected.displayName}")
+        val options = modes.map { getString(it.label) }.toTypedArray()
+        AlertDialog.Builder(this).setTitle(R.string.input_mode)
+            .setSingleChoiceItems(options, modes.indexOf(KeyDispatcher.currentMode)) { dialog, index ->
+                KeyDispatcher.setMode(this, modes[index])
+                appendLog(getString(R.string.mode_setting, options[index]))
                 updateUi()
-                Toast.makeText(this, "已切换: ${selected.displayName}", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+            }.setNegativeButton(R.string.cancel, null).show()
     }
+
+    private val buttons = listOf("none" to R.string.menu_none, "play_pause" to R.string.menu_play,
+        "home" to R.string.menu_home, "mute" to R.string.menu_mute, "menu" to R.string.menu_back)
 
     private fun showMenuBindingDialog() {
-        val options = arrayOf(
-            "无 (默认: 保持原始按键功能)",
-            "播放/暂停 键 (play_pause, 推荐，位于左下角)",
-            "电视/Home 图标 键 (home, 位于右下角)",
-            "静音 键 (mute, 位于左上角)",
-            "返回 键 (menu, 位于底部中间)"
-        )
-        val values = arrayOf("none", "play_pause", "home", "mute", "menu")
+        val options = buttons.map { getString(it.second) }.toTypedArray()
         val current = DeviceInfo.getMenuButtonBinding(this)
-        val currentIndex = values.indexOf(current).let { if (it >= 0) it else 0 }
-
-        AlertDialog.Builder(this)
-            .setTitle("绑定遥控器按键为 Android Menu 键")
-            .setSingleChoiceItems(options, currentIndex) { dialog, which ->
-                val selected = values[which]
+        AlertDialog.Builder(this).setTitle(R.string.menu_dialog)
+            .setSingleChoiceItems(options, buttons.indexOfFirst { it.first == current }.coerceAtLeast(0)) { dialog, index ->
+                val selected = buttons[index].first
+                // Settings apply in-process; no reason to create a background service on a stopped TV.
                 DeviceInfo.setMenuButtonBinding(this, selected)
+                KeyDispatcher.menuBindingButton = selected
                 RemoteController.menuBindingButton = selected
-                AtvAccessibilityService.instance?.menuBindingButton = selected
-
-                // Notify running AtvService
-                val intent = Intent(this, AtvService::class.java).apply {
-                    action = AtvService.ACTION_SET_MENU_BINDING
-                    putExtra(AtvService.EXTRA_BUTTON, selected)
-                }
-                startService(intent)
-
-                appendLog("[Config] Menu 键绑定: ${options[which]}")
+                appendLog(getString(R.string.menu_setting, options[index]))
                 updateUi()
-                Toast.makeText(this, "已设置: ${options[which]}", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun getMenuBindingDisplayName(binding: String): String {
-        return when (binding.lowercase()) {
-            "play_pause" -> "播放/暂停 键 (play_pause)"
-            "home" -> "电视/Home 图标 键 (home)"
-            "mute" -> "静音 键 (mute)"
-            "menu" -> "返回 键 (menu)"
-            "none", "" -> "无 (默认)"
-            else -> binding
-        }
+            }.setNegativeButton(R.string.cancel, null).show()
     }
 
     private fun appendLog(line: String) {
@@ -265,7 +240,8 @@ class MainActivity : AppCompatActivity() {
         tvLog.text = logEntries.joinToString("\n")
     }
 
-    private fun getWifiIpAddress(): String {
-        return DeviceInfo.getLocalIpAddress(this) ?: "Unknown"
+    override fun onDestroy() {
+        infoWorker.shutdownNow()
+        super.onDestroy()
     }
 }

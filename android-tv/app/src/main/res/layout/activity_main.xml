@@ -15,7 +15,7 @@
             android:id="@+id/tvTitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Apple TV Remote Receiver"
+            android:text="@string/app_name"
             android:textColor="#FFFFFF"
             android:textSize="28sp"
             android:textStyle="bold" />
@@ -25,7 +25,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="Control your Android TV directly using an iPhone / iPad Control Center Remote"
+            android:text="@string/subtitle"
             android:textColor="#B0BEC5"
             android:textSize="15sp" />
 
@@ -33,6 +33,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="18dp"
+            android:baselineAligned="false"
             android:orientation="horizontal">
 
             <LinearLayout
@@ -48,7 +49,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:focusable="true"
-                    android:text="Сопряжение остановлено"
+                    android:text="@string/pair_stopped"
                     android:textColor="#4CAF50"
                     android:textSize="24sp"
                     android:textStyle="bold" />
@@ -58,7 +59,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="IP Address: Loading..."
+                    android:text="@string/loading"
                     android:textColor="#ECEFF1"
                     android:textSize="16sp" />
 
@@ -67,7 +68,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="Status: Initializing..."
+                    android:text="@string/loading"
                     android:textColor="#4CAF50"
                     android:textSize="16sp" />
 
@@ -76,7 +77,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="Accessibility Service: Checking..."
+                    android:text="@string/loading"
                     android:textColor="#ECEFF1"
                     android:textSize="15sp" />
 
@@ -85,7 +86,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Menu 键映射: 无 (默认)"
+                    android:text="@string/loading"
                     android:textColor="#ECEFF1"
                     android:textSize="14sp" />
 
@@ -94,7 +95,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="按键注入: 自动自适应 (硬件 -> ADB -> 无障碍)"
+                    android:text="@string/loading"
                     android:textColor="#81D4FA"
                     android:textSize="14sp" />
 
@@ -103,7 +104,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="通道检测: 硬件驱动[--] | 本地ADB[--] | 无障碍[--]"
+                    android:text="@string/loading"
                     android:textColor="#ECEFF1"
                     android:textSize="13sp" />
 
@@ -111,21 +112,21 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="16dp"
-                    android:orientation="horizontal">
+                    android:orientation="vertical">
 
                     <Button
                         android:id="@+id/btnToggle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Stop Server"
+                        android:text="@string/start"
                         android:focusable="true" />
 
                     <Button
                         android:id="@+id/btnAccessibility"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginStart="14dp"
-                        android:text="Accessibility Settings"
+                        android:layout_marginTop="4dp"
+                        android:text="@string/access_settings"
                         android:focusable="true" />
 
                 </LinearLayout>
@@ -134,21 +135,21 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:orientation="horizontal">
+                    android:orientation="vertical">
 
                     <Button
                         android:id="@+id/btnInjectionMode"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="切换按键注入模式"
+                        android:text="@string/input_mode"
                         android:focusable="true" />
 
                     <Button
                         android:id="@+id/btnMenuBinding"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginStart="14dp"
-                        android:text="设置 Menu 键"
+                        android:layout_marginTop="4dp"
+                        android:text="@string/menu_button"
                         android:focusable="true" />
 
                 </LinearLayout>
@@ -167,26 +168,20 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Live Event Log"
+                    android:text="@string/event_log"
                     android:textColor="#90CAF9"
                     android:textSize="18sp"
                     android:textStyle="bold" />
-
-                <ScrollView
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:layout_marginTop="10dp">
 
                     <TextView
                         android:id="@+id/tvLog"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
                         android:fontFamily="monospace"
-                        android:text="Waiting for Apple TV Remote connection..."
+                        android:text="@string/log_empty"
                         android:textColor="#CFD8DC"
                         android:textSize="13sp" />
-
-                </ScrollView>
 
             </LinearLayout>
 

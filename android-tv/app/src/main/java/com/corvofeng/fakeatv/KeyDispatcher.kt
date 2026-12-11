@@ -1,109 +1,58 @@
 package com.corvofeng.fakeatv
 
 import android.content.Context
-import android.util.Log
+import androidx.annotation.StringRes
 
-enum class InjectionMode(val key: String, val displayName: String) {
-    AUTO("auto", "自动自适应 (硬件 -> ADB -> 无障碍)"),
-    EVENT("event", "仅硬件事件 (/dev/input)"),
-    ADB("adb", "仅本地 ADB (127.0.0.1:5555)"),
-    A11Y("a11y", "仅无障碍服务 (Accessibility)");
-
+enum class InjectionMode(val key: String, @StringRes val label: Int) {
+    AUTO("auto", R.string.mode_auto), EVENT("event", R.string.mode_event),
+    ADB("adb", R.string.mode_adb), A11Y("a11y", R.string.mode_access);
     companion object {
-        fun fromKey(key: String): InjectionMode {
-            return values().find { it.key.equals(key, ignoreCase = true) } ?: AUTO
-        }
+        fun fromKey(key: String) = values().firstOrNull { it.key.equals(key, true) } ?: AUTO
     }
 }
 
 object KeyDispatcher {
-    private const val TAG = "KeyDispatcher"
-
-    @Volatile
-    var currentMode: InjectionMode = InjectionMode.AUTO
-
-    @Volatile
-    var menuBindingButton: String = "none"
-
-    @Volatile
-    var lastUsedEngine: String = "未执行"
+    @Volatile var currentMode = InjectionMode.AUTO
+        private set
+    @Volatile var menuBindingButton = "none"
+    @Volatile var lastUsedEngine = ""
         private set
 
-    fun init(context: Context, connectDriver: Boolean = false) {
-        val savedModeKey = DeviceInfo.getInjectionMode(context)
-        currentMode = InjectionMode.fromKey(savedModeKey)
-        menuBindingButton = DeviceInfo.getMenuButtonBinding(context)
-        Log.i(TAG, "KeyDispatcher initialized: mode=$currentMode, menuBinding=$menuBindingButton")
+    val supportsMenuBinding get() = currentMode == InjectionMode.ADB || currentMode == InjectionMode.EVENT
 
-        // Pre-warm local ADB connection in background if mode is AUTO or ADB
-        if (connectDriver && (currentMode == InjectionMode.AUTO || currentMode == InjectionMode.ADB)) {
-            LocalAdbDriver.init(context)
-        }
+    fun init(context: Context, connectDriver: Boolean = false) {
+        currentMode = InjectionMode.fromKey(DeviceInfo.getInjectionMode(context))
+        menuBindingButton = DeviceInfo.getMenuButtonBinding(context)
+        if (connectDriver) activate(context, currentMode)
+    }
+
+    private fun activate(context: Context, mode: InjectionMode) {
+        if (mode == InjectionMode.ADB) LocalAdbDriver.init(context) else LocalAdbDriver.stop()
+        if (mode == InjectionMode.EVENT) RemoteController.initDevice() else RemoteController.close()
     }
 
     fun setMode(context: Context, mode: InjectionMode) {
         currentMode = mode
         DeviceInfo.setInjectionMode(context, mode.key)
-        Log.i(TAG, "InjectionMode updated to: $mode")
-        if (mode == InjectionMode.AUTO || mode == InjectionMode.ADB) {
-            LocalAdbDriver.init(context)
-        }
+        if (AtvService.displayCode != null) activate(context, mode)
+    }
+
+    fun stopDrivers() {
+        LocalAdbDriver.stop()
+        RemoteController.close()
+        lastUsedEngine = ""
     }
 
     fun dispatchButton(name: String): String {
-        val lowerName = name.lowercase().trim()
-        val isMappedToMenu = menuBindingButton.isNotBlank() &&
-                menuBindingButton != "none" &&
-                menuBindingButton.equals(lowerName, ignoreCase = true)
-
-        var executedEngine = "none"
-
-        when (currentMode) {
-            InjectionMode.AUTO -> {
-                // Tier 1: Hardware Event (/dev/input)
-                if (RemoteController.isHardwareAvailable && RemoteController.sendKey(lowerName, isMappedToMenu)) {
-                    executedEngine = "硬件事件驱动 (/dev/input)"
-                }
-                // Tier 2: Local ADB (127.0.0.1:5555)
-                else if (LocalAdbDriver.sendKey(lowerName, isMappedToMenu)) {
-                    executedEngine = "本地 ADB (127.0.0.1:5555)"
-                }
-                // Tier 3: Accessibility Service fallback
-                else if (AtvAccessibilityService.instance?.sendKey(lowerName, isMappedToMenu) == true) {
-                    executedEngine = "无障碍服务 (Accessibility)"
-                } else {
-                    executedEngine = "分发失败 (无可用通道)"
-                }
-            }
-
-            InjectionMode.EVENT -> {
-                if (RemoteController.sendKey(lowerName, isMappedToMenu)) {
-                    executedEngine = "硬件事件驱动"
-                } else {
-                    executedEngine = "硬件驱动失败 (无权限或设备不存在)"
-                }
-            }
-
-            InjectionMode.ADB -> {
-                if (LocalAdbDriver.sendKey(lowerName, isMappedToMenu)) {
-                    executedEngine = "本地 ADB"
-                } else {
-                    executedEngine = "本地 ADB 失败 (端口未连接或已关闭)"
-                }
-            }
-
-            InjectionMode.A11Y -> {
-                if (AtvAccessibilityService.instance?.sendKey(lowerName, isMappedToMenu) == true) {
-                    executedEngine = "无障碍服务"
-                } else {
-                    executedEngine = "无障碍服务失败 (服务未开启)"
-                }
-            }
+        val lower = name.lowercase().trim()
+        val mapped = menuBindingButton != "none" && menuBindingButton.equals(lower, true)
+        val mode = currentMode
+        val used = when (mode) {
+            InjectionMode.ADB -> if (LocalAdbDriver.sendKey(lower, mapped)) "ADB" else null
+            InjectionMode.EVENT -> if (RemoteController.sendKey(lower, mapped)) "event" else null
+            InjectionMode.AUTO, InjectionMode.A11Y ->
+                if (AtvAccessibilityService.instance?.sendKey(lower) == true) "Accessibility" else null
         }
-
-        lastUsedEngine = executedEngine
-        val display = if (isMappedToMenu) "$name -> MENU" else name
-        Log.i(TAG, "dispatchButton: $display via [$executedEngine]")
-        return executedEngine
+        return (used ?: "unavailable").also { lastUsedEngine = it }
     }
 }

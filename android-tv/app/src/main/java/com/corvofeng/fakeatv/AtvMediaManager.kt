@@ -140,64 +140,36 @@ object AtvMediaManager {
         }
     }
 
-    fun handleMediaCommand(command: String, param: Long) {
+    /** Dispatch to the active media session, or use Android's public media-key router.
+     * A submitted key is not proof that the current player accepted it. */
+    fun handleMediaCommand(context: Context, command: String, param: Long): Boolean {
         val lower = command.lowercase().trim()
-        Log.i(TAG, "handleMediaCommand: $lower (param=$param)")
-
         val controls = activeController?.transportControls
-
-        when (lower) {
-            "play" -> {
-                if (controls != null) {
-                    controls.play()
-                } else {
-                    LocalAdbDriver.sendKey("media_play")
+        return try {
+            if (controls != null) {
+                when (lower) {
+                    "play" -> controls.play()
+                    "pause" -> controls.pause()
+                    "toggle", "play_pause", "toggle_play_pause" -> {
+                        if (activeController?.playbackState?.state == PlaybackState.STATE_PLAYING) controls.pause() else controls.play()
+                    }
+                    "next" -> controls.skipToNext()
+                    "prev" -> controls.skipToPrevious()
+                    "stop" -> controls.stop()
+                    "seek" -> if (param in 0..Long.MAX_VALUE / 1000) controls.seekTo(param * 1000) else return false
+                    else -> return false
                 }
+            } else {
+                val key = MediaKeys.code(lower).takeIf { it != 0 } ?: return false
+                val audio = context.getSystemService(android.media.AudioManager::class.java) ?: return false
+                val at = android.os.SystemClock.uptimeMillis()
+                audio.dispatchMediaKeyEvent(android.view.KeyEvent(at, at, android.view.KeyEvent.ACTION_DOWN, key, 0))
+                audio.dispatchMediaKeyEvent(android.view.KeyEvent(at, at, android.view.KeyEvent.ACTION_UP, key, 0))
             }
-            "pause" -> {
-                if (controls != null) {
-                    controls.pause()
-                } else {
-                    LocalAdbDriver.sendKey("media_pause")
-                }
-            }
-            "toggle" -> {
-                val isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
-                if (controls != null) {
-                    if (isPlaying) controls.pause() else controls.play()
-                } else {
-                    LocalAdbDriver.sendKey("play_pause")
-                }
-            }
-            "next" -> {
-                if (controls != null) {
-                    controls.skipToNext()
-                } else {
-                    LocalAdbDriver.sendKey("media_next")
-                }
-            }
-            "prev" -> {
-                if (controls != null) {
-                    controls.skipToPrevious()
-                } else {
-                    LocalAdbDriver.sendKey("media_previous")
-                }
-            }
-            "stop" -> {
-                if (controls != null) {
-                    controls.stop()
-                } else {
-                    LocalAdbDriver.sendKey("media_stop")
-                }
-            }
-            "seek" -> {
-                if (controls != null) {
-                    controls.seekTo(param * 1000)
-                }
-            }
-            else -> {
-                Log.w(TAG, "Unknown media command: $command")
-            }
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Media command unavailable", e)
+            false
         }
     }
 }

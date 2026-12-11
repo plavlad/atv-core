@@ -59,14 +59,16 @@ object RemoteController {
     )
 
     private var outputStream: FileOutputStream? = null
-    var isHardwareAvailable: Boolean = false
+    @Volatile var isHardwareAvailable: Boolean = false
         private set
 
-    init {
-        initDevice()
+    @Synchronized fun close() {
+        try { outputStream?.close() } catch (_: Exception) {}
+        outputStream = null
+        isHardwareAvailable = false
     }
 
-    fun initDevice(): Boolean {
+    @Synchronized fun initDevice(): Boolean {
         try {
             val file = File(DEFAULT_EVENT_PATH)
             if (file.exists() && file.canWrite()) {
@@ -110,7 +112,7 @@ object RemoteController {
 
     private fun sendHardwareKey(keyCode: Int): Boolean {
         synchronized(this) {
-            if (outputStream == null && !initDevice()) {
+            if (outputStream == null) {
                 return false
             }
             try {

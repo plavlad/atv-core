@@ -15,6 +15,7 @@ object AtvNative {
         fun onAudio(volume: Double, muted: Boolean)
         fun onEvent(kind: String, detail: String)
         fun onTextInput(text: String)
+        fun onTextInsertion(text: String)
         fun onMediaCommand(command: String, param: Long)
     }
 
