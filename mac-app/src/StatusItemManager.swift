@@ -5,6 +5,7 @@ final class StatusItemManager: NSObject, NSMenuDelegate {
     private let manager = ProcessManager.shared
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
+    private weak var pinItem: NSMenuItem?
     private var timer: Timer?
     private var isBusy = false
     private var showText: Bool {
@@ -18,10 +19,13 @@ final class StatusItemManager: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.delegate = self
         statusItem.menu = menu
+        menuNeedsUpdate(menu)
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.refresh()
-        }
+        // The user may open the menu before the CLI prints its PIN. Refresh
+        // its existing label, including while AppKit is tracking the menu.
+        let poll = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(poll, forMode: .common)
+        timer = poll
     }
 
     private func refresh() {
@@ -31,6 +35,12 @@ final class StatusItemManager: NSObject, NSMenuDelegate {
                                            accessibilityDescription: text)
         statusItem.button?.title = showText ? " " + text : ""
         statusItem.button?.toolTip = "Apple TV Remote · " + text
+        pinItem?.isHidden = !running
+        pinItem?.title = pairingTitle
+    }
+
+    private var pairingTitle: String {
+        manager.pairingPIN.map { "配对 PIN：\($0)" } ?? "配对 PIN：等待接收进程报告"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -46,10 +56,11 @@ final class StatusItemManager: NSObject, NSMenuDelegate {
         _ = add("Apple TV Remote")
         if let pid = manager.currentPID {
             _ = add("接收进程运行中（PID \(pid)）")
-            _ = add(manager.pairingPIN.map { "配对 PIN：\($0)" } ?? "配对 PIN：等待接收进程报告")
         } else {
             _ = add("接收进程已停止")
         }
+        pinItem = add(pairingTitle)
+        pinItem?.isHidden = !running
         if let issue = manager.lastIssue { _ = add(issue) }
         _ = add("HTTP 诊断已关闭；不监测手机连接状态。")
         menu.addItem(.separator())
